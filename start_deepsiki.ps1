@@ -55,6 +55,11 @@ if (Test-Health "http://127.0.0.1:8080/health") {
     if ($IsMoE26B) {
         # Split MoE experts onto 32GB DDR4 RAM (--load-mode none prevents Windows cold mmap page-fault stalls!)
         $LlamaArgs += @("--cpu-moe", "--load-mode", "none")
+        # -ub 1024 + --swa-full (measured 2026-12-09 on the real prompt, ~2.6k tokens):
+        #   next turn 1.9s -> 1.35s, turn after a new [MEM] memory 19.5s -> 6.1s (prefix reused
+        #   instead of re-processing everything), cold prompt 18.4s -> 15.7s. Costs ~440MB VRAM
+        #   (peak 5.3GB of 6GB with a screen image). -ub 2048 was ~1.4s faster cold but +200MB.
+        $LlamaArgs += @("-ub", "1024", "--swa-full")
     }
     if (Test-Path $MmprojPath) {
         $LlamaArgs += @("--mmproj", $MmprojPath, "--image-max-tokens", "280")

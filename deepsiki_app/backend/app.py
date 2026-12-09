@@ -125,7 +125,7 @@ SYSTEM_RULES_TEMPLATE = """{persona_prompt}
   감정: happy 기쁨 / excited 신남 / shy 칭찬받거나 쑥스러움 / pout 투정·질투 / surprised 놀람 / sad 서운함·걱정 / curious 정말 궁금할 때만 / neutral 평소
   행동(없으면 생략): nod 끄덕 / tilt 갸웃 / bounce 들썩 / lean 다가감 / turnaway 고개 돌림 / point 가리킴
 - 물결표(~)나 늘여쓰기는 쓰지 않는다.
-- 사용자 말 앞의 [지금: ...]은 그 말을 한 시각이다. 시간 얘기는 필요할 때만 하고, 이 표시를 따라 쓰지 않는다.
+- 사용자 말 앞의 [지금: ... · ...]은 그 말을 한 시각과 대답 요령이다. 요령은 따르고, 시간 얘기는 필요할 때만 하며, 이 표시를 따라 쓰지 않는다.
 - 사용자가 취향·이름·일정·습관 등 오래 기억할 개인 정보를 말하면 대사 맨 끝에 [MEM:기억할 한 줄]을 붙인다 (평범한 잡담엔 붙이지 않는다).
 - [실행한 PC 동작 결과]나 [실시간 웹 검색 결과]가 주어지면 그 내용을 바탕으로 자연스럽게 대답한다.
 
@@ -1178,6 +1178,41 @@ def _is_local_llm(cfg: dict[str, Any]) -> bool:
     return not (cfg.get("llm_mode") == "api" and cfg.get("api_llm_key"))
 
 
+_prewarm_task: Optional[asyncio.Task] = None
+
+
+async def _prewarm_next_turn(cfg: dict[str, Any]) -> None:
+    """Process system prompt + history (as the next turn will send it) while the user talks.
+
+    Most turns this costs well under a second (only the last reply is new). It matters when the
+    prefix changed: a new [MEM] memory rewrites the system prompt and the history window jumps
+    every few turns. On the 26B model that re-processing takes ~15-20s, which otherwise lands on
+    the user's next question; measured: next turn 1.5s instead of ~19s after a prewarm.
+    """
+    try:
+        endpoint, headers, payload = _build_llm_request(cfg, "", time_note="")
+        payload["messages"] = payload["messages"][:-1]  # prefix only: system + history
+        payload["max_tokens"] = 1
+        timeout = aiohttp.ClientTimeout(total=120)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(endpoint, json=payload, headers=headers) as resp:
+                data = await resp.json()
+        t = data.get("timings") or {}
+        print(
+            f"[deepsiki] prewarm: {t.get('prompt_n')} new tokens "
+            f"in {round(t.get('prompt_ms') or 0)}ms (cached {t.get('cache_n')})"
+        )
+    except Exception as exc:
+        print(f"[deepsiki] prewarm skipped: {exc}")
+
+
+def _schedule_prewarm(cfg: dict[str, Any]) -> None:
+    global _prewarm_task
+    if not _is_local_llm(cfg) or (_prewarm_task and not _prewarm_task.done()):
+        return
+    _prewarm_task = asyncio.create_task(_prewarm_next_turn(cfg))
+
+
 def _history_user_text(user_msg: str, has_image: bool, screen_note: str) -> str:
     """What gets stored in history for a turn: images are dropped, so keep a text trace of
     what was on screen so follow-ups like "아까 그거 뭐였지?" still have context."""
@@ -1204,8 +1239,16 @@ def _time_note(now: Optional[time.struct_time] = None) -> str:
     )
     h12 = h % 12 or 12
     return (
-        f"[지금: {t.tm_mon}월 {t.tm_mday}일 {_WEEKDAYS_KO[t.tm_wday]}요일 {part} {h12}시 {t.tm_min}분]"
+        f"[지금: {t.tm_mon}월 {t.tm_mday}일 {_WEEKDAYS_KO[t.tm_wday]}요일 {part} {h12}시 {t.tm_min}분"
+        f" · {TURN_HINT}]"
     )
+
+
+# Speech-habit reminder carried in every turn's stamp. The 26B model ignores these habits when
+# they only live in the system prompt, but follows them right next to the user's words. Tested
+# over 10-turn conversations: replies with "?" 7 -> 3-4 of 10, ending in a question 3 -> 1,
+# "진짜" 4-6 -> 1. It is saved in history with the stamp, so the prompt cache is unaffected.
+TURN_HINT = "되묻지 말고 내 반응으로 시작해 평서문으로 끝내기, 진짜는 빼고"
 
 
 _browser_agent = browser_agent.BrowserAgentManager(DATA_DIR / "browser_profile")
@@ -1474,6 +1517,7 @@ async def chat(req: ChatRequest):
         "user", f"{tnote}\n{_history_user_text(user_msg, bool(req.image_b64), screen_note)}"
     )
     _save_message("assistant", reply_text, emotion)
+    _schedule_prewarm(cfg)
 
     llm_ms = round((time.perf_counter() - t0) * 1000)
 
@@ -1785,6 +1829,7 @@ async def chat_stream(req: ChatRequest):
                 "user", f"{tnote}\n{_history_user_text(user_msg, bool(req.image_b64), screen_note)}"
             )
             _save_message("assistant", full_text, state["emotion"])
+            _schedule_prewarm(cfg)
             done = {
                 "type": "done",
                 "text": full_text,
