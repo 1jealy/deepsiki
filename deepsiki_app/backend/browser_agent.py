@@ -20,6 +20,8 @@ import asyncio
 import json
 import os
 import re
+import subprocess
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -43,7 +45,7 @@ _DOM_SNAPSHOT_JS = r"""() => {
   const sel = 'a[href], button, input:not([type="hidden"]), textarea, [role="button"], [role="link"]';
   const nodes = document.querySelectorAll(sel);
   for (const el of nodes) {
-    if (els.length >= 35) break;
+    if (els.length >= 22) break;
     const rect = el.getBoundingClientRect();
     if (rect.width < 8 || rect.height < 8) continue;
     if (rect.bottom < 0 || rect.top > window.innerHeight + 120) continue;
@@ -78,21 +80,39 @@ _DOM_SNAPSHOT_JS = r"""() => {
 }"""
 
 _BROWSER_AGENT_RE = re.compile(
-    r"(?:브라우저(?:로|에서)|웹\s*페이지|이\s*페이지|지금\s*페이지|방금\s*연\s*페이지|"
+    r"(?:브라우저(?:로|에서|애서)?|웹\s*페이지|이\s*페이지|지금\s*페이지|방금\s*연\s*페이지|"
     r"페이지\s*(?:요약|읽어|정리|내용)|사이트\s*(?:들어가|열어서|가서|요약)|"
-    r"유튜브(?:에서|로)?.*(?:첫\s*번째|바로\s*틀어|재생해|틀어\s*줘|틀어줘)|"
-    r"들어가서.*(?:눌러|클릭|검색|읽어|찾아|요약|틀어)|"
+    r"유튜브|들어가서.*(?:눌러|클릭|검색|읽어|찾아|요약|틀어)|"
     r"열어서.*(?:눌러|클릭|검색|읽어|찾아|요약|틀어)|"
-    r"링크\s*(?:눌러|클릭|열어)|뒤로\s*가)"
+    r"(?:노래|음악|영상|브금|bgm).*(?:틀어|재생)|"
+    r"링크\s*(?:눌러|클릭|열어)|뒤로\s*가)",
+    flags=re.IGNORECASE,
 )
 
 _PAGE_READ_RE = re.compile(
     r"(?:이\s*페이지|지금\s*페이지|방금\s*연\s*페이지|현재\s*페이지|기사|웹\s*페이지).*(?:요약|읽어|정리|뭐야|내용)"
 )
 
-_YT_PLAY_RE = re.compile(
-    r"유튜브(?:에서|로)?\s*(.+?)\s*(?:첫\s*번째\s*영상\s*)?(?:바로\s*)?(?:틀어\s*줘|틀어줘|재생해\s*줘|재생해줘|틀어)"
+_YT_PLAY_TRIGGER_RE = re.compile(r"(?:틀어|재생|켜\s*줘|켜줘|보여\s*줘|보여줘|검색)")
+_YT_NOISE_RE = re.compile(
+    r"(?:유튜브(?:에서|애서|로)?|브라우저(?:에서|로)?|첫\s*번째\s*영상|바로|좀|한번|다시|"
+    r"노래|음악|영상|뮤비|브금|bgm|"
+    r"틀어\s*줄래|틀어줄래|틀어\s*줘|틀어줘|틀어\s*봐|틀어|"
+    r"재생해\s*줄래|재생해줄래|재생해\s*줘|재생해줘|재생해|"
+    r"켜\s*줄래|켜줄래|켜\s*줘|켜줘|검색해\s*줘|검색해줘|검색해)",
+    flags=re.IGNORECASE,
 )
+
+
+def _extract_youtube_query(goal: str) -> Optional[str]:
+    if not _YT_PLAY_TRIGGER_RE.search(goal):
+        return None
+    if not re.search(r"(?:유튜브|노래|음악|영상|뮤비|브금|bgm)", goal, flags=re.IGNORECASE):
+        return None
+    q = _YT_NOISE_RE.sub(" ", goal)
+    q = re.sub(r"[?!.,~\"']+", " ", q)
+    q = re.sub(r"\s+", " ", q).strip()
+    return q if len(q) >= 1 else None
 
 _AGENT_SYSTEM_PROMPT = """너는 브라우저 조작 에이전트야. 사용자의 목표를 달성하기 위해 현재 웹페이지의 DOM 목록을 보고 **딱 하나의 JSON 행동**만 출력해.
 가능한 행동:
@@ -107,6 +127,29 @@ _AGENT_SYSTEM_PROMPT = """너는 브라우저 조작 에이전트야. 사용자�
 - 반드시 JSON 객체 하나만 출력해 (마크다운·설명 금지).
 - 목표를 이미 달성했거나 페이지 내용을 읽었으면 즉시 {"action":"done","summary":"..."}를 출력해.
 - 결제·구매·삭제·송금·로그인 버튼은 절대 클릭하지 마."""
+
+
+_AD_HOST_RE = re.compile(
+    r"(?:doubleclick\.net|googlesyndication\.com|googleadservices\.com|"
+    r"adservice\.google\.|youtube\.com/pagead/|youtube\.com/api/stats/ads|"
+    r"youtube\.com/ptracking|taboola\.com|outbrain\.com)",
+    flags=re.IGNORECASE,
+)
+
+_YT_AD_SKIP_JS = r"""() => {
+  if (window.__dsYtAdSkip) return;
+  window.__dsYtAdSkip = setInterval(() => {
+    const skip = document.querySelector(
+      '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, button.ytp-ad-overlay-close-button'
+    );
+    if (skip) skip.click();
+    const adShowing = document.querySelector('.ad-showing video');
+    if (adShowing && Number.isFinite(adShowing.duration) && adShowing.duration > 0) {
+      adShowing.muted = true;
+      adShowing.currentTime = adShowing.duration;
+    }
+  }, 400);
+}"""
 
 
 def find_browser_executable() -> Optional[str]:
@@ -152,15 +195,12 @@ class BrowserAgentManager:
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
+        self._proc: Optional[subprocess.Popen] = None
+        self._dedicated_port = 9223
 
     async def close(self) -> None:
         try:
-            if self._context is not None and self._mode == "dedicated":
-                await self._context.close()
-        except Exception:
-            pass
-        try:
-            if self._browser is not None and self._mode == "cdp":
+            if self._browser is not None:
                 await self._browser.close()
         except Exception:
             pass
@@ -174,6 +214,17 @@ class BrowserAgentManager:
         self._context = None
         self._page = None
         self._mode = None
+
+    async def _connect_cdp_with_retry(self, cdp_url: str, timeout_sec: float = 8.0):
+        deadline = time.monotonic() + timeout_sec
+        last_err: Optional[Exception] = None
+        while time.monotonic() < deadline:
+            try:
+                return await self._pw.chromium.connect_over_cdp(cdp_url, timeout=2500)
+            except Exception as exc:
+                last_err = exc
+                await asyncio.sleep(0.25)
+        raise RuntimeError(f"CDP({cdp_url}) 연결 시간 초과: {last_err}")
 
     async def _ensure_page(self, mode: str, cdp_url: str):
         from playwright.async_api import async_playwright
@@ -197,13 +248,12 @@ class BrowserAgentManager:
 
         if mode == "cdp":
             try:
-                self._browser = await self._pw.chromium.connect_over_cdp(cdp_url, timeout=4000)
+                self._browser = await self._pw.chromium.connect_over_cdp(cdp_url, timeout=3500)
             except Exception as exc:
                 await self.close()
                 raise RuntimeError(
                     f"기존 브라우저 CDP({cdp_url}) 연결 실패. "
-                    f"Brave/Chrome을 --remote-debugging-port=9222 옵션으로 실행하거나, "
-                    f"설정에서 '전용 창' 모드를 선택해 주세요. ({exc})"
+                    f"start_browser_cdp.bat으로 브라우저를 켜거나 설정에서 '전용 창' 모드를 선택해 주세요."
                 ) from exc
             contexts = self._browser.contexts
             self._context = contexts[0] if contexts else await self._browser.new_context()
@@ -211,20 +261,52 @@ class BrowserAgentManager:
             self._page = pages[-1] if pages else await self._context.new_page()
             return self._page
 
-        # Dedicated persistent browser window using already-installed Brave/Chrome/Edge
+        # Dedicated mode: launch installed Brave/Chrome/Edge with --remote-debugging-port=9223
+        # and attach via CDP (avoids Playwright pipe hangs on Brave Origin and starts in ~1s!).
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        exe = find_browser_executable()
-        launch_kwargs: dict[str, Any] = {
-            "user_data_dir": str(self.profile_dir),
-            "headless": False,
-            "viewport": None,
-            "args": ["--start-maximized", "--no-first-run", "--no-default-browser-check"],
-        }
-        if exe:
-            launch_kwargs["executable_path"] = exe
-        self._context = await self._pw.chromium.launch_persistent_context(**launch_kwargs)
+        dedicated_cdp = f"http://127.0.0.1:{self._dedicated_port}"
+        try:
+            self._browser = await self._pw.chromium.connect_over_cdp(dedicated_cdp, timeout=1200)
+        except Exception:
+            exe = find_browser_executable()
+            if not exe:
+                await self.close()
+                raise RuntimeError("설치된 Brave/Chrome/Edge 브라우저를 찾지 못했습니다.")
+            # Explicitly set SW_SHOWMAXIMIZED so Brave NEVER inherits SW_HIDE from a hidden app.py!
+            si = None
+            if os.name == "nt":
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 3  # SW_SHOWMAXIMIZED
+            self._proc = subprocess.Popen(
+                [
+                    exe,
+                    f"--remote-debugging-port={self._dedicated_port}",
+                    f"--user-data-dir={self.profile_dir}",
+                    "--start-maximized",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "about:blank",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                startupinfo=si,
+            )
+            self._browser = await self._connect_cdp_with_retry(dedicated_cdp, timeout_sec=8.0)
+
+        contexts = self._browser.contexts
+        self._context = contexts[0] if contexts else await self._browser.new_context()
         pages = self._context.pages
-        self._page = pages[0] if pages else await self._context.new_page()
+        self._page = pages[-1] if pages else await self._context.new_page()
+        try:
+            await self._context.route(
+                _AD_HOST_RE,
+                lambda route: asyncio.create_task(route.abort()),
+            )
+            await self._context.add_init_script(_YT_AD_SKIP_JS)
+            await self._page.evaluate(_YT_AD_SKIP_JS)
+        except Exception:
+            pass
         try:
             await self._page.bring_to_front()
         except Exception:
@@ -244,7 +326,7 @@ class BrowserAgentManager:
         mode: str = "dedicated",
         cdp_url: str = "http://127.0.0.1:9222",
         llm_call: Optional[Callable[[list[dict[str, str]]], Awaitable[str]]] = None,
-        max_steps: int = 5,
+        max_steps: int = 3,
     ) -> str:
         """Execute a multi-step browser goal safely and return a concise Korean result."""
         async with self._lock:
@@ -263,22 +345,20 @@ class BrowserAgentManager:
                     f"{snap['text'][:1000]}"
                 )
 
-            # Fast-Path 2: Direct YouTube search & play first video
-            m_yt = _YT_PLAY_RE.search(goal)
-            if m_yt:
-                q = re.sub(r"(?:영상|노래|음악|좀|한번)$", "", m_yt.group(1)).strip()
-                if q:
-                    url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(q)
-                    await page.goto(url, wait_until="domcontentloaded", timeout=15000)
-                    try:
-                        first_vid = page.locator("ytd-video-renderer a#video-title").first
-                        await first_vid.wait_for(state="visible", timeout=8000)
-                        vid_title = (await first_vid.inner_text()).strip()
-                        await first_vid.click()
-                        await page.wait_for_timeout(800)
-                        return f"유튜브에서 '{q}' 검색 후 첫 번째 영상 '{vid_title}'을 재생했습니다."
-                    except Exception:
-                        return f"유튜브에서 '{q}' 검색 결과 페이지를 열었습니다."
+            # Fast-Path 2: Direct YouTube search & play first video (any Korean word order!)
+            yt_q = _extract_youtube_query(goal)
+            if yt_q:
+                url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(yt_q)
+                await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                try:
+                    first_vid = page.locator("ytd-video-renderer a#video-title").first
+                    await first_vid.wait_for(state="visible", timeout=8000)
+                    vid_title = (await first_vid.inner_text()).strip()
+                    await first_vid.click()
+                    await page.wait_for_timeout(800)
+                    return f"유튜브에서 '{yt_q}' 검색 후 첫 번째 영상 '{vid_title}'을 재생했습니다."
+                except Exception:
+                    return f"유튜브에서 '{yt_q}' 검색 결과 페이지를 열었습니다."
 
             # Fast-Path 3: Simple back navigation
             if re.search(r"뒤로\s*가", goal) and len(goal) < 16:
@@ -294,7 +374,7 @@ class BrowserAgentManager:
             for step in range(1, max(1, min(5, max_steps)) + 1):
                 snap = await self._snapshot(page)
                 el_lines = "\n".join(
-                    f"[{e['idx']}] <{e['tag']}> {e['label']}" for e in snap.get("elements", [])[:35]
+                    f"[{e['idx']}] <{e['tag']}> {e['label']}" for e in snap.get("elements", [])[:22]
                 )
                 user_prompt = (
                     f"목표: {goal}\n"
@@ -302,7 +382,7 @@ class BrowserAgentManager:
                     f"현재 페이지: {snap.get('title')} ({snap.get('url')})\n"
                     f"이전 행동: {', '.join(history_log) if history_log else '없음'}\n"
                     f"클릭/입력 가능한 요소:\n{el_lines or '(없음)'}\n"
-                    f"페이지 본문 일부:\n{snap.get('text', '')[:650]}"
+                    f"페이지 본문 일부:\n{snap.get('text', '')[:400]}"
                 )
                 raw = await llm_call(
                     [

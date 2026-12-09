@@ -374,16 +374,21 @@ def launch_safe_app(alias_key: str) -> str:
     if not info:
         return ""
     label, candidates = info
+    si = None
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 1  # SW_SHOWNORMAL (never inherit SW_HIDE from hidden backend)
     for cand in candidates:
         if cand.endswith("Discord\\Update.exe") and Path(cand).exists():
-            subprocess.Popen([cand, "--processStart", "Discord.exe"])
+            subprocess.Popen([cand, "--processStart", "Discord.exe"], startupinfo=si)
             return f"{label} 앱을 실행했습니다."
         if Path(cand).exists():
-            subprocess.Popen([cand])
+            subprocess.Popen([cand], startupinfo=si)
             return f"{label} 앱을 실행했습니다."
         resolved = shutil.which(cand)
         if resolved:
-            subprocess.Popen([resolved])
+            subprocess.Popen([resolved], startupinfo=si)
             return f"{label} 앱을 실행했습니다."
     return f"{label} 앱 실행 파일을 찾지 못했습니다."
 
@@ -466,8 +471,52 @@ def extract_memory_tags(text: str) -> tuple[str, list[str]]:
 
 
 # ---------------------------------------------------------------------------
-# 6. Unified Intent Router for Fast Deterministic PC Control
+# 6. Unified Autonomous Tool Call Parser & Executor (called by LLM [TOOL:...])
 # ---------------------------------------------------------------------------
+_TOOL_CALL_RE = re.compile(r"^\s*\[TOOL\s*:\s*([a-zA-Z0-9_]+)(?:\s*\|\s*([^\]]*))?\]", flags=re.IGNORECASE)
+
+
+def parse_tool_call(raw_text: str) -> Optional[tuple[str, str]]:
+    """Parse leading `[TOOL:name|arg]` emitted by the LLM. Returns (name, arg) or None."""
+    m = _TOOL_CALL_RE.match(raw_text.strip())
+    if not m:
+        return None
+    name = m.group(1).strip().lower()
+    arg = (m.group(2) or "").strip()
+    return name, arg
+
+
+def build_tool_prompt_block(
+    *,
+    web_search_enabled: bool = True,
+    pc_control_enabled: bool = True,
+    browser_agent_enabled: bool = True,
+) -> str:
+    """Concise tool manual injected into SYSTEM_RULES_TEMPLATE so the LLM decides autonomously."""
+    lines: list[str] = []
+    if web_search_enabled:
+        lines.append("- [TOOL:web_search|검색어] : 날씨, 뉴스, 최신 정보, 모르는 사실 검색")
+    if browser_agent_enabled:
+        lines.append("- [TOOL:youtube_play|검색어] : Brave 브라우저에서 유튜브 검색 후 첫 영상 바로 재생")
+        lines.append("- [TOOL:browser_read|] : 현재 열린 브라우저 페이지 본문 읽기·요약")
+        lines.append("- [TOOL:browser_goal|목표] : Brave 브라우저에서 사이트 이동·클릭·검색·탐색")
+    if pc_control_enabled:
+        lines.append("- [TOOL:media|동작] : volume_up / volume_down / volume_mute / play_pause / next_track / prev_track")
+        lines.append("- [TOOL:launch_app|앱이름] : 메모장, 계산기, 브레이브, 크롬, 디스코드, 스팀, 카카오톡 등 실행")
+        lines.append("- [TOOL:mouse_wiggle|] : 마우스 커서를 화면 중앙에서 한 바퀴 움직여 보이기")
+        lines.append("- [TOOL:mouse_scroll|down 또는 up] : 화면 스크롤 내리기/올리기")
+        lines.append("- [TOOL:click_text|글자] : 화면 OCR에서 해당 글자 버튼 클릭 (위험 버튼 자동 차단)")
+        lines.append("- [TOOL:type_text|입력할 글자] : 현재 포커스된 입력창에 한글/텍스트 입력")
+    lines.append("- [TOOL:timer|초|내용] : 지정한 초 뒤에 사용자에게 알림 (예: 10분 뒤 라면 -> [TOOL:timer|600|라면])")
+
+    return (
+        "# 직접 사용 가능한 도구 (필요할 때만 사용)\n"
+        "사용자의 요청을 처리하기 위해 도구가 필요하다고 판단하면, 대사 대신 **오직 도구 태그 하나만** 출력한다.\n"
+        "도구가 필요 없는 평범한 대화는 평소처럼 바로 [감정:행동] 대사로 답한다.\n"
+        + "\n".join(lines)
+    )
+
+
 def needs_screen_for_click(user_msg: str) -> bool:
     return bool(re.search(r"(눌러\s*줘|눌러줘|클릭해\s*줘|클릭해줘|클릭해|눌러)", user_msg))
 

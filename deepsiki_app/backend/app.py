@@ -125,6 +125,7 @@ SYSTEM_RULES_TEMPLATE = """{persona_prompt}
   감정: happy 기쁨 / excited 신남 / shy 칭찬받거나 쑥스러움 / pout 투정·질투 / surprised 놀람 / sad 서운함·걱정 / curious 정말 궁금할 때만 / neutral 평소
   행동(없으면 생략): nod 끄덕 / tilt 갸웃 / bounce 들썩 / lean 다가감 / turnaway 고개 돌림 / point 가리킴
 - 물결표(~)나 늘여쓰기는 쓰지 않는다.
+- 사용자 말 앞의 [지금: ...]은 그 말을 한 시각이다. 시간 얘기는 필요할 때만 하고, 이 표시를 따라 쓰지 않는다.
 - 사용자가 취향·이름·일정·습관 등 오래 기억할 개인 정보를 말하면 대사 맨 끝에 [MEM:기억할 한 줄]을 붙인다 (평범한 잡담엔 붙이지 않는다).
 - [실행한 PC 동작 결과]나 [실시간 웹 검색 결과]가 주어지면 그 내용을 바탕으로 자연스럽게 대답한다.
 
@@ -190,12 +191,16 @@ def _save_message(role: str, content: str, emotion: str = "neutral") -> None:
         conn.commit()
 
 
+_TIME_PREFIX_RE = re.compile(r"^\[지금: [^\]\n]*\]\n")
+
+
 def _get_recent_messages(limit: int = 12) -> list[dict[str, str]]:
+    """History for display: the "[지금: ...]" time stamp kept for the LLM is stripped."""
     with _db_lock, sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
             "SELECT role, content FROM messages ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
-    return [{"role": r, "content": c} for r, c in reversed(rows)]
+    return [{"role": r, "content": _TIME_PREFIX_RE.sub("", c)} for r, c in reversed(rows)]
 
 
 HISTORY_MIN_MESSAGES = 12
@@ -1100,15 +1105,11 @@ def _format_ocr(
 
         near = [ln[4] for ln in sorted(lines, key=dist) if dist(ln) <= OCR_NEAR_CURSOR_PX][:2]
 
-    # The pointer hint goes last, right before the user's words: the small model follows the
-    # most recent instruction best.
-    parts = ["[화면 글자 인식 결과 (위에서 아래, 같은 줄은 | 로 구분)]\n" + "\n".join(body)]
-    if near:
-        parts.append(
-            f"[마우스 바로 옆 글자: {' / '.join(near)}] "
-            "사용자가 '이거', '이건', '여기'라고 하면 바로 이걸 말하는 거야."
-        )
-    return "\n".join(parts), near, used
+    # No separate "mouse is next to X" hint here: the model read it out loud ("마우스 옆에 적힌
+    # 글자 보였어요?"). When the user says "이거/여기", _screen_context writes the pointed-at
+    # words into their sentence instead.
+    text = "[화면 글자 인식 결과 (위에서 아래, 같은 줄은 | 로 구분)]\n" + "\n".join(body)
+    return text, near, used
 
 
 _last_ocr_lines: list[tuple[int, int, int, int, str]] = []
@@ -1191,8 +1192,9 @@ _WEEKDAYS_KO = "월화수목금토일"
 def _time_note(now: Optional[time.struct_time] = None) -> str:
     """Current local time for the persona's time-aware reactions ("늦었으니 자요").
 
-    Only the live user turn carries it (history stores the bare words), so the system prompt
-    and history stay byte-identical and the prompt cache keeps working.
+    The same stamp is saved with the user's words in history: if the live turn carried it but
+    history did not, every next turn would diverge there and llama-server would re-process the
+    previous exchange (~1.4s on the 26B model). /api/history strips it for display.
     """
     t = now or time.localtime()
     h = t.tm_hour
@@ -1202,8 +1204,7 @@ def _time_note(now: Optional[time.struct_time] = None) -> str:
     )
     h12 = h % 12 or 12
     return (
-        f"[현재 시각: {t.tm_mon}월 {t.tm_mday}일 {_WEEKDAYS_KO[t.tm_wday]}요일 "
-        f"{part} {h12}시 {t.tm_min}분. 시간 얘기는 필요할 때만]"
+        f"[지금: {t.tm_mon}월 {t.tm_mday}일 {_WEEKDAYS_KO[t.tm_wday]}요일 {part} {h12}시 {t.tm_min}분]"
     )
 
 
@@ -1248,50 +1249,76 @@ async def _call_llm_oneshot(
         return ""
 
 
-async def _run_agent_tools(
-    user_msg: str, cfg: dict[str, Any], has_fresh_ocr: bool
+async def _execute_llm_tool(
+    name: str, arg: str, cfg: dict[str, Any], has_fresh_ocr: bool
 ) -> str:
-    """Run Browser Agent, deterministic PC/app/media/timer/OCR-click actions, and/or live web search."""
-    blocks: list[str] = []
+    """Execute a tool autonomously chosen by 딥식이 ([TOOL:name|arg])."""
+    n = name.strip().lower()
+    a = arg.strip()
+    print(f"[deepsiki/tool-call] 딥식이 자율 호출: {n}({a!r})")
 
-    # 1) Playwright Browser Agent (Dedicated Window or Existing Browser CDP)
-    if bool(cfg.get("browser_agent_enabled", True)) and browser_agent.is_browser_agent_request(user_msg):
+    if n == "web_search":
+        if not bool(cfg.get("web_search_enabled", True)):
+            return "웹 검색 설정이 꺼져 있습니다."
+        res = await asyncio.to_thread(tools_agent.web_search_sync, a, 4)
+        return res or f"'{a}'에 대한 검색 결과를 찾지 못했습니다."
+
+    if n in ("youtube_play", "browser_read", "browser_goal"):
+        if not bool(cfg.get("browser_agent_enabled", True)):
+            return "브라우저 에이전트 설정이 꺼져 있습니다."
         mode = str(cfg.get("browser_agent_mode") or "dedicated").lower()
         cdp_url = str(cfg.get("browser_cdp_url") or "http://127.0.0.1:9222").strip()
-        b_res = await _browser_agent.run_goal(
-            user_msg,
-            mode=mode,
-            cdp_url=cdp_url,
-            llm_call=lambda msgs: _call_llm_oneshot(cfg, msgs),
-            max_steps=5,
+        goal = (
+            f"유튜브에서 {a} 틀어줘"
+            if n == "youtube_play"
+            else ("지금 페이지 요약해줘" if n == "browser_read" else a)
         )
-        if b_res:
-            print(f"[deepsiki/browser] result: {b_res[:140]}")
-            blocks.append(f"[브라우저 에이전트 실행 결과]\n{b_res}")
-        return "\n".join(blocks)
+        try:
+            return await asyncio.wait_for(
+                _browser_agent.run_goal(
+                    goal,
+                    mode=mode,
+                    cdp_url=cdp_url,
+                    llm_call=lambda msgs: _call_llm_oneshot(cfg, msgs, max_tokens=90),
+                    max_steps=3,
+                ),
+                timeout=22.0,
+            )
+        except asyncio.TimeoutError:
+            return "브라우저 작업 시간이 초과되었습니다."
 
-    # 2) Fast deterministic PC/media/app/timer/OCR-click actions
-    loop = asyncio.get_running_loop()
-    pc_result = await asyncio.to_thread(
-        tools_agent.detect_and_run_pc_action,
-        user_msg,
-        pc_control_enabled=bool(cfg.get("pc_control_enabled", True)),
-        ocr_lines=_last_ocr_lines if has_fresh_ocr else None,
-        schedule_timer_cb=lambda secs, lbl: loop.call_soon_threadsafe(_schedule_timer, secs, lbl),
-    )
-    if pc_result:
-        print(f"[deepsiki/tools] pc_action: {pc_result}")
-        blocks.append(f"[실행한 PC 동작 결과: {pc_result}]")
+    if n == "timer":
+        parts = [p.strip() for p in a.split("|", 1)]
+        try:
+            secs = int(re.sub(r"[^\d]", "", parts[0]) or "60")
+        except ValueError:
+            secs = 60
+        secs = max(1, min(12 * 3600, secs))
+        label = parts[1] if len(parts) > 1 and parts[1] else "타이머"
+        _schedule_timer(secs, label)
+        return f"{secs}초 뒤 '{label}' 타이머를 설정했습니다."
 
-    # 3) Free real-time web search (DuckDuckGo)
-    if bool(cfg.get("web_search_enabled", True)):
-        query = tools_agent.extract_web_search_query(user_msg)
-        if query:
-            web_block = await asyncio.to_thread(tools_agent.web_search_sync, query, 4)
-            if web_block:
-                blocks.append(web_block)
+    if not bool(cfg.get("pc_control_enabled", True)):
+        return "PC·앱·마우스 조작 설정이 꺼져 있습니다."
 
-    return "\n".join(blocks)
+    if n == "media":
+        return await asyncio.to_thread(tools_agent.media_control, a.lower())
+    if n == "launch_app":
+        return await asyncio.to_thread(tools_agent.launch_safe_app, a)
+    if n == "mouse_wiggle":
+        return await asyncio.to_thread(tools_agent.mouse_wiggle)
+    if n == "mouse_scroll":
+        direction = "up" if "up" in a.lower() or "위" in a else "down"
+        return await asyncio.to_thread(tools_agent.mouse_scroll, direction, 6)
+    if n == "type_text":
+        return await asyncio.to_thread(tools_agent.type_text_korean, a)
+    if n == "click_text":
+        if not has_fresh_ocr and not _last_ocr_lines:
+            return f"화면에서 '{a}' 위치를 찾을 OCR 데이터가 없습니다."
+        _ok, info = await asyncio.to_thread(tools_agent.click_ocr_text, a, _last_ocr_lines)
+        return info
+
+    return f"알 수 없는 도구: {n}"
 
 
 def _build_llm_request(
@@ -1301,27 +1328,33 @@ def _build_llm_request(
     screen_note: str = "",
     ocr_text: str = "",
     tool_context: str = "",
+    time_note: Optional[str] = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """Build an OpenAI-compatible chat request.
 
     Message order is chosen so llama-server's prompt cache can reuse as much as possible:
-      1) static persona + rules
+      1) static persona + rules + tool manual + long-term memories (static across turns!)
       2) history window whose start only moves every few turns (_get_history_window)
-      3) long-term memories + current user turn (+ optional screen image, never kept)
+      3) current user turn: time stamp + words (+ optional tool results / screen text / image)
     """
     persona = str(cfg.get("persona_prompt") or DEFAULT_PERSONA_PROMPT).strip()
     system_prompt = SYSTEM_RULES_TEMPLATE.format(persona_prompt=persona)
+    tool_manual = tools_agent.build_tool_prompt_block(
+        web_search_enabled=bool(cfg.get("web_search_enabled", True)),
+        pc_control_enabled=bool(cfg.get("pc_control_enabled", True)),
+        browser_agent_enabled=bool(cfg.get("browser_agent_enabled", True)),
+    )
+    system_prompt += f"\n\n{tool_manual}"
+    memories = _get_memories(10)
+    if memories:
+        mem_lines = "\n".join(f"- {m['fact']}" for m in memories)
+        system_prompt += f"\n\n# 기억해둘 정보 (주인님에 대해 알게 된 것)\n{mem_lines}"
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     messages.extend(_get_history_window())
 
-    memories = _get_memories(10)
-    memory_block = ""
-    if memories:
-        mem_lines = "\n".join(f"- {m['fact']}" for m in memories)
-        memory_block = f"[기억해둘 정보]\n{mem_lines}\n\n"
-
+    tnote = _time_note() if time_note is None else time_note
     tool_block = f"{tool_context}\n" if tool_context else ""
-    user_text = f"{_time_note()}\n{memory_block}{tool_block}{user_msg}"
+    user_text = f"{tnote}\n{tool_block}{user_msg}"
     if not image_b64 and ocr_text:
         # Text-only screen look: OCR read enough, so the screenshot was skipped for speed.
         anchor = f"맨 앞 창: {screen_note}. " if screen_note else ""
@@ -1391,9 +1424,9 @@ async def chat(req: ChatRequest):
     cfg = _load_settings()
     t0 = time.perf_counter()
     screen_note, ocr_text, prompt_msg, image_b64 = await _screen_context(req, user_msg)
-    tool_context = await _run_agent_tools(user_msg, cfg, bool(req.screen_full))
+    tnote = _time_note()  # saved with the words below so the next turn's cache still matches
     endpoint, headers, payload = _build_llm_request(
-        cfg, prompt_msg, image_b64, screen_note, ocr_text, tool_context
+        cfg, prompt_msg, image_b64, screen_note, ocr_text, "", time_note=tnote
     )
 
     try:
@@ -1414,6 +1447,22 @@ async def chat(req: ChatRequest):
     raw_reply = (
         data.get("choices", [{}])[0].get("message", {}).get("content") or ""
     )
+    tool_call = tools_agent.parse_tool_call(raw_reply)
+    if tool_call:
+        tool_name, tool_arg = tool_call
+        tool_res = await _execute_llm_tool(tool_name, tool_arg, cfg, bool(req.screen_full))
+        tool_ctx = (
+            f"[도구 실행 완료 ({tool_name}): {tool_res}]\n"
+            "(도구는 이미 실행했으니 추가 도구 태그 없이 바로 [감정:행동] 대사로 자연스럽게 답해.)"
+        )
+        ep2, hd2, pl2 = _build_llm_request(
+            cfg, prompt_msg, None, screen_note, ocr_text, tool_ctx, time_note=tnote
+        )
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as session:
+            async with session.post(ep2, json=pl2, headers=hd2) as resp2:
+                if resp2.status == 200:
+                    data2 = await resp2.json()
+                    raw_reply = data2.get("choices", [{}])[0].get("message", {}).get("content") or ""
     raw_reply, mem_facts = tools_agent.extract_memory_tags(raw_reply)
     for fact in mem_facts:
         _add_memory_dedup(fact)
@@ -1421,7 +1470,9 @@ async def chat(req: ChatRequest):
     if not reply_text:
         reply_text = "응? 방금 잠깐 딴생각했어, 다시 말해줄래?"
 
-    _save_message("user", _history_user_text(user_msg, bool(req.image_b64), screen_note))
+    _save_message(
+        "user", f"{tnote}\n{_history_user_text(user_msg, bool(req.image_b64), screen_note)}"
+    )
     _save_message("assistant", reply_text, emotion)
 
     llm_ms = round((time.perf_counter() - t0) * 1000)
@@ -1497,6 +1548,24 @@ def _pop_sentences(buf: str, final: bool) -> tuple[list[str], str]:
     return out, rest
 
 
+_CLAUSE_BREAK_RE = re.compile(r"[,，]\s")
+FIRST_CLAUSE_MIN_CHARS = 8
+
+
+def _pop_first_clause(buf: str) -> tuple[Optional[str], str]:
+    """Before the first sentence is done, cut its opening clause at a comma.
+
+    TTS time grows with length (~35ms per character at 8 steps), so speaking
+    "웹 검색 기능이라니," while the rest is still generating starts the voice ~1-2s sooner.
+    """
+    if _SENTENCE_END_RE.search(buf):
+        return None, buf
+    m = _CLAUSE_BREAK_RE.search(buf)
+    if m and len(buf[: m.end()].strip()) >= FIRST_CLAUSE_MIN_CHARS:
+        return buf[: m.end()].strip(), buf[m.end() :]
+    return None, buf
+
+
 async def _iter_llm_deltas(endpoint: str, headers: dict[str, str], payload: dict[str, Any]):
     timeout = aiohttp.ClientTimeout(total=60, sock_read=30)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -1537,9 +1606,9 @@ async def chat_stream(req: ChatRequest):
 
     cfg = _load_settings()
     screen_note, ocr_text, prompt_msg, image_b64 = await _screen_context(req, user_msg)
-    tool_context = await _run_agent_tools(user_msg, cfg, bool(req.screen_full))
+    tnote = _time_note()  # saved with the words below so the next turn's cache still matches
     endpoint, headers, payload = _build_llm_request(
-        cfg, prompt_msg, image_b64, screen_note, ocr_text, tool_context
+        cfg, prompt_msg, image_b64, screen_note, ocr_text, "", time_note=tnote
     )
     payload["stream"] = True
     t0 = time.perf_counter()
@@ -1553,6 +1622,7 @@ async def chat_stream(req: ChatRequest):
         "emotion": "neutral",
         "action": "none",
         "texts": [],
+        "clause_chunks": 0,  # first-clause pieces spoken early; not counted as sentences
         "memories_added": [],
         "first_token_ms": None,
         "llm_ms": None,
@@ -1574,6 +1644,11 @@ async def chat_stream(req: ChatRequest):
         def flush(final: bool) -> None:
             nonlocal body
             parts, body = _pop_sentences(body, final)
+            if not parts and not state["texts"] and not final:
+                clause, body = _pop_first_clause(body)
+                if clause:
+                    parts = [clause]
+                    state["clause_chunks"] += 1
             for part in parts:
                 part_no_mem, mem_facts = tools_agent.extract_memory_tags(part)
                 for fact in mem_facts:
@@ -1584,14 +1659,25 @@ async def chat_stream(req: ChatRequest):
                     state["texts"].append(clean)
                     sentences.put_nowait(clean)
 
-        try:
-            deltas = _iter_llm_deltas(endpoint, headers, payload)
+        async def stream_pass(ep: str, hd: dict[str, str], pl: dict[str, Any], allow_tool: bool) -> Optional[tuple[str, str]]:
+            nonlocal raw_head, body, tag_done
+            raw_head = ""
+            body = ""
+            tag_done = False
+            deltas = _iter_llm_deltas(ep, hd, pl)
             try:
                 async for delta in deltas:
                     if state["first_token_ms"] is None:
                         state["first_token_ms"] = elapsed_ms()
                     if not tag_done:
                         raw_head += delta
+                        stripped = raw_head.lstrip()
+                        if allow_tool and stripped.upper().startswith("[TOOL"):
+                            if "]" not in stripped and len(stripped) < 160:
+                                continue
+                            tc = tools_agent.parse_tool_call(raw_head)
+                            if tc:
+                                return tc
                         result = _split_leading_tag(raw_head)
                         if result is None:
                             continue
@@ -1600,14 +1686,34 @@ async def chat_stream(req: ChatRequest):
                     else:
                         body += delta
                     flush(False)
-                    if len(state["texts"]) >= MAX_SPOKEN_SENTENCES:
+                    if len(state["texts"]) - state["clause_chunks"] >= MAX_SPOKEN_SENTENCES:
                         body = ""  # drop the unfinished rest; leaving the loop closes the LLM stream
                         break
             finally:
                 await deltas.aclose()  # closes the HTTP stream so llama-server stops generating
             if not tag_done:
+                if allow_tool:
+                    tc = tools_agent.parse_tool_call(raw_head)
+                    if tc:
+                        return tc
                 body = await start_body(_split_leading_tag(raw_head, final=True))
             flush(True)
+            return None
+
+        try:
+            tool_call = await stream_pass(endpoint, headers, payload, allow_tool=True)
+            if tool_call:
+                tool_name, tool_arg = tool_call
+                tool_res = await _execute_llm_tool(tool_name, tool_arg, cfg, bool(req.screen_full))
+                tool_ctx = (
+                    f"[도구 실행 완료 ({tool_name}): {tool_res}]\n"
+                    "(도구는 이미 실행했으니 추가 도구 태그 없이 바로 [감정:행동] 대사로 자연스럽게 답해.)"
+                )
+                ep2, hd2, pl2 = _build_llm_request(
+                    cfg, prompt_msg, None, screen_note, ocr_text, tool_ctx, time_note=tnote
+                )
+                pl2["stream"] = True
+                await stream_pass(ep2, hd2, pl2, allow_tool=False)
             state["llm_ms"] = elapsed_ms()
         except Exception as exc:  # keep whatever was already spoken
             state["error"] = str(exc)
@@ -1675,7 +1781,9 @@ async def chat_stream(req: ChatRequest):
                     ensure_ascii=False,
                 ) + "\n"
 
-            _save_message("user", _history_user_text(user_msg, bool(req.image_b64), screen_note))
+            _save_message(
+                "user", f"{tnote}\n{_history_user_text(user_msg, bool(req.image_b64), screen_note)}"
+            )
             _save_message("assistant", full_text, state["emotion"])
             done = {
                 "type": "done",
