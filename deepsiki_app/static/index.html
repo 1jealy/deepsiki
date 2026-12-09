@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>딥식이</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- Full-screen transparent Live2D canvas -->
+  <canvas id="live2d-canvas"></canvas>
+
+  <!-- Floating Glass Speech Bubble (positioned above 딥식이) -->
+  <div id="speech-bubble" class="glass-bubble hidden" role="status" aria-live="polite">
+    <div id="bubble-user-heard" class="bubble-heard hidden"></div>
+    <div id="bubble-text" class="bubble-text"></div>
+  </div>
+
+  <!-- Live VTuber Subtitle (anchored cleanly above the dock, 100% click-through) -->
+  <div id="subtitle-box" class="subtitle-box hidden" aria-live="polite">
+    <span id="subtitle-text" class="subtitle-text"></span>
+  </div>
+
+  <!-- Ultra-Slim Floating Dock (anchored cleanly below 딥식이) -->
+  <div id="dock" class="glass-dock">
+    <button id="mic-btn" class="icon-btn" title="음성 대화 켜기/끄기 (자동 음성 감지)">
+      <span class="mic-ring" id="mic-ring"></span>
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="9" y="2" width="6" height="11" rx="3" />
+        <path d="M5 10a7 7 0 0 0 14 0" />
+        <line x1="12" y1="17" x2="12" y2="21" />
+      </svg>
+    </button>
+
+    <input
+      id="chat-input"
+      type="text"
+      placeholder="딥식이한테 말 걸기..."
+      autocomplete="off"
+      spellcheck="false"
+    />
+
+    <button id="screen-btn" class="icon-btn" title="다음 대화에 화면 첨부 (즉시 보기: Ctrl+Shift+S)">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2" y="4" width="20" height="14" rx="2" />
+        <line x1="8" y1="21" x2="16" y2="21" />
+        <line x1="12" y1="18" x2="12" y2="21" />
+      </svg>
+    </button>
+
+    <button id="send-btn" class="icon-btn send-btn" title="전송">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="22" y1="2" x2="11" y2="13" />
+        <polygon points="22 2 15 22 11 13 2 9 22 2" />
+      </svg>
+    </button>
+
+    <button id="settings-btn" class="icon-btn" title="설정">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+      </svg>
+    </button>
+  </div>
+
+  <!-- Sleek Minimal Settings Popover -->
+  <div id="settings-panel" class="glass-panel hidden">
+    <div class="panel-header">
+      <span>딥식이 설정</span>
+      <button id="settings-close" class="close-btn" title="닫기">×</button>
+    </div>
+
+    <div class="panel-body">
+      <div class="field-row">
+        <label>두뇌 모드</label>
+        <div class="seg-control">
+          <button type="button" class="seg-btn active" data-mode="local">로컬 (Gemma 4)</button>
+          <button type="button" class="seg-btn" data-mode="api">클라우드 API</button>
+        </div>
+      </div>
+
+      <div id="api-fields" class="hidden">
+        <div class="field-col">
+          <label>API Base URL</label>
+          <input id="set-api-url" type="text" placeholder="https://api.deepseek.com/v1" />
+        </div>
+        <div class="field-col">
+          <label>모델 ID</label>
+          <input id="set-api-model" type="text" placeholder="deepseek-chat" />
+        </div>
+        <div class="field-col">
+          <label>API Key</label>
+          <input id="set-api-key" type="password" placeholder="sk-..." />
+        </div>
+      </div>
+
+      <div class="field-row">
+        <label>음성 출력</label>
+        <input id="set-tts-enabled" type="checkbox" checked />
+      </div>
+
+      <div class="field-row">
+        <label>TTS 엔진</label>
+        <div class="seg-control">
+          <button type="button" class="tts-seg-btn active" data-engine="supertonic">Supertonic 3</button>
+          <button type="button" class="tts-seg-btn" data-engine="edge">Edge-TTS</button>
+        </div>
+      </div>
+
+      <div id="supertonic-fields">
+        <div class="field-col">
+          <label>목소리 스타일 (슈퍼톤 한국어)</label>
+          <div class="mem-input-row">
+            <select id="set-supertonic-voice">
+              <option value="F1">F1 (여성 1 · 밝고 또렷함)</option>
+              <option value="F2">F2 (여성 2 · 차분·부드러움)</option>
+              <option value="F3">F3 (여성 3 · 경쾌·발랄함)</option>
+              <option value="F4">F4 (여성 4 · 따뜻한 톤)</option>
+              <option value="F5">F5 (여성 5 · 나긋나긋함)</option>
+              <option value="M1">M1 (남성 1)</option>
+              <option value="M2">M2 (남성 2)</option>
+            </select>
+            <button id="btn-tts-preview" class="mini-btn" type="button">미리듣기</button>
+          </div>
+        </div>
+        <div class="field-col">
+          <label>말하기 속도 <span id="speed-val">1.08x</span></label>
+          <input id="set-supertonic-speed" type="range" min="0.85" max="1.35" step="0.02" value="1.08" />
+        </div>
+      </div>
+
+      <div class="field-row">
+        <label>대사 자막 표시</label>
+        <input id="set-subtitle-enabled" type="checkbox" checked />
+      </div>
+
+      <div class="field-row">
+        <label>상단 말풍선 표시</label>
+        <input id="set-bubble-enabled" type="checkbox" />
+      </div>
+
+      <div class="field-row">
+        <label>자동 화면 반응 (변화 감지 시 선톡)</label>
+        <input id="set-auto-screen" type="checkbox" />
+      </div>
+
+      <div class="field-col">
+        <label>성격 프롬프트</label>
+        <textarea id="set-persona-prompt" rows="4" placeholder="딥식이의 성격과 말투 설정..."></textarea>
+      </div>
+
+      <div class="field-col">
+        <label>음성 볼륨 <span id="vol-val">90%</span></label>
+        <input id="set-tts-vol" type="range" min="0" max="1" step="0.05" value="0.9" />
+      </div>
+
+      <div class="field-col">
+        <label>마이크 감도 (낮을수록 민감) <span id="vad-val">0.024</span></label>
+        <input id="set-vad-th" type="range" min="0.005" max="0.06" step="0.002" value="0.024" />
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="field-col">
+        <label>장기기억 메모</label>
+        <div class="mem-input-row">
+          <input id="mem-input" type="text" placeholder="예: 나는 개발자고 밤에 작업해" />
+          <button id="mem-add-btn" class="mini-btn" type="button">추가</button>
+        </div>
+        <ul id="mem-list" class="mem-list"></ul>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="action-row">
+        <button id="btn-reset-pos" class="mini-btn ghost" type="button">위치 초기화</button>
+        <button id="btn-clear-chat" class="mini-btn ghost" type="button">대화 비우기</button>
+        <button id="btn-save-settings" class="mini-btn primary" type="button">저장</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live2D Cubism 5 + PIXI Runtime -->
+  <script src="/static/libs/live2dcubismcore.min.js"></script>
+  <script src="/static/libs/live2d.min.js"></script>
+  <script src="/static/libs/pixi.min.js"></script>
+  <script src="/static/libs/index.min.js"></script>
+  <script src="/static/animator.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

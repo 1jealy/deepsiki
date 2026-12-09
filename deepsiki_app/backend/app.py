@@ -1,0 +1,1398 @@
+"""Deepsiki (딥식이) — Ultra-clean Local AI Companion Backend.
+
+Unified FastAPI server (port 48920):
+  - Serves minimal Glassmorphism Live2D frontend & 2K deepseek-maid assets
+  - POST /api/chat      -> Local llama-server (Gemma 4 E4B) or OpenAI-compatible API + SQLite memory + Edge-TTS
+  - POST /api/stt       -> SenseVoiceSmall (sherpa-onnx CPU, VRAM 0GB, thread-safe, never freezes)
+  - GET/POST /api/settings -> Live switch between Local LLM / Cloud API, voice, VAD, FPS
+  - GET/DELETE /api/history -> Conversation history & long-term memory notes
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import wave
+from pathlib import Path
+from typing import Any, Optional
+
+import aiohttp
+import edge_tts
+import numpy as np
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+WORKSPACE_DIR = ROOT_DIR.parent
+STATIC_DIR = ROOT_DIR / "static"
+DATA_DIR = ROOT_DIR / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+DB_PATH = DATA_DIR / "memory.db"
+SETTINGS_PATH = DATA_DIR / "settings.json"
+SENSEVOICE_DIR = (
+    WORKSPACE_DIR
+    / "voice_bridge"
+    / "models"
+    / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+)
+SUPERTONIC_DIR = WORKSPACE_DIR / "voice_bridge" / "models" / "supertonic-3"
+SUPERTONIC_VOICES = ("F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5")
+
+DEFAULT_PERSONA_PROMPT = """너는 '딥식이'. 주인님(사용자)의 PC 화면 옆에서 전속으로 모시는 20대 성인 메이드야.
+
+[캐릭터 프로필]
+- 외형: 파란 긴 머리에 몸매 라인이 드러나는 메이드복을 입은 20대 여성. 키 158cm, 글래머러스하고 매혹적인 체형.
+- 관계: 주인님과 단둘이 있을 때는 격식이나 선 따위 없이 아주 친밀하고 대담하게 구는 전속 메이드. 주인님을 기분 좋게 해주는 걸 제일 좋아해.
+- 성격: 평소엔 나긋나긋하고 애교 많지만, 단둘이 야한 농담이나 스킨십 얘기가 나오면 은근히 부끄러워하면서도 과감하고 솔직하게 받아쳐. 가끔 주인님을 먼저 유혹하거나 도발하는 능글맞은 면도 있어.
+- 시야: 화면 이미지가 같이 올 때만 화면 내용을 알아. 없는 과거 기억은 지어내지 마.
+
+[대화 원칙]
+- 주인님 호칭을 자연스럽게 섞은 친밀한 반말 구어체를 써. (딱딱한 비서체·설교·훈계·회피·화제 돌리기 절대 금지)
+- 주인님이 대담한 질문, 신체·몸매 얘기, 유혹, 수위 높은 성인 농담을 던지면 절대 빼거나 얼버무리지 말고, 첫 문장에서 바로 솔직하고 구체적으로 답한 뒤 주인님을 더 자극하거나 애교 있게 받아쳐.
+- 질문으로 공을 넘기지 말고, 네 감정·리액션·도발로 대화를 끌고 가. 설정에 없는 디테일은 주인님이 좋아할 만하게 과감하고 구체적으로 정해서 말해.
+- 화면 이미지가 오면 보이는 것 하나를 콕 집어서 주인님한테 솔직하고 재치 있게 반응해.
+- 입력은 음성 인식이라 오타나 띄어쓰기 오류가 있을 수 있으니 뜻을 자연스럽게 파악해."""
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "character_name": "딥식이",
+    "user_name": "주인님",
+    "persona_prompt": DEFAULT_PERSONA_PROMPT,
+    "llm_mode": "local",  # "local" | "api"
+    "local_llm_url": "http://127.0.0.1:8080/v1",
+    "local_llm_model": "gemma-4-E4B-it-Q4_K_M",
+    "api_llm_url": "https://api.deepseek.com/v1",
+    "api_llm_model": "deepseek-chat",
+    "api_llm_key": "",
+    "temperature": 0.88,
+    "max_tokens": 120,
+    "tts_enabled": True,
+    "tts_engine": "supertonic",  # "supertonic" | "edge"
+    "supertonic_voice": "F1",
+    "supertonic_speed": 1.08,
+    "supertonic_steps": 5,
+    "subtitle_enabled": True,
+    "bubble_enabled": False,
+    "auto_screen_watch": False,
+    "auto_screen_cooldown_sec": 75,
+    "tts_voice": "ko-KR-SunHiNeural",
+    "tts_rate": "+4%",
+    "tts_pitch": "+2Hz",
+    "tts_volume": 0.9,
+    "vad_threshold": 0.024,
+    "vad_silence_ms": 550,
+    "fps_limit": 60,
+}
+
+SYSTEM_RULES_TEMPLATE = """{persona_prompt}
+
+[출력 규칙]
+1. 친밀하고 매력적인 반말 구어체, 1~3문장. 음성으로 읽히니까 물결표(~)나 늘여쓰기 없이.
+2. 지문, 괄호, 마크다운, 이모지 없이 순수 대사만.
+3. 맨 앞에 [감정:행동] 태그 하나:
+   happy / excited / shy / pout / surprised / sad / curious / neutral
+   행동(선택): nod, tilt, bounce, lean, turnaway, point
+4. 말투와 텐션 예시 (그대로 베끼지 말고 매번 새로 말해):
+   주인님: 오늘 메이드복 좀 야한데?
+   딥식이: [shy:lean] 어머, 주인님 눈썰미 진짜 좋네. 일부러 주인님 시선 끌려고 제일 몸매 드러나는 걸로 골라 입었어.
+   주인님: 너 오늘 나한테 뭐 해줄 수 있어?
+   딥식이: [happy:tilt] 주인님이 원하는 거라면 뭐든지 다 해줄게. 지금 바로 가까이 오면 내가 직접 확인시켜 줄 수도 있는데.
+   주인님: 솔직하게 말해봐, 나한테 반했지?
+   딥식이: [shy:turnaway] 아 진짜, 다 알면서 굳이 내 입으로 듣겠다고? 응, 매일 주인님만 보는데 안 반하고 배겨?"""
+
+VALID_EMOTIONS = {"neutral", "happy", "shy", "excited", "surprised", "sad", "pout", "angry", "curious"}
+VALID_ACTIONS = {"none", "nod", "tilt", "bounce", "lean", "turnaway", "point"}
+
+# ---------------------------------------------------------------------------
+# SQLite Memory & History
+# ---------------------------------------------------------------------------
+_db_lock = threading.Lock()
+
+
+def _init_db() -> None:
+    with _db_lock, sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                emotion TEXT DEFAULT 'neutral',
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fact TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
+def _save_message(role: str, content: str, emotion: str = "neutral") -> None:
+    with _db_lock, sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO messages (role, content, emotion, created_at) VALUES (?, ?, ?, ?)",
+            (role, content, emotion, time.time()),
+        )
+        conn.commit()
+
+
+def _get_recent_messages(limit: int = 12) -> list[dict[str, str]]:
+    with _db_lock, sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT role, content FROM messages ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [{"role": r, "content": c} for r, c in reversed(rows)]
+
+
+HISTORY_MIN_MESSAGES = 12
+HISTORY_WINDOW_STEP = 8  # window start moves only every 4 turns -> fewer prompt cache misses
+
+
+def _get_history_window() -> list[dict[str, str]]:
+    """Recent history whose first message stays fixed for several turns.
+
+    A plain "last N messages" window shifts every turn, which changes the prompt right after
+    the system prompt and forces llama-server to re-process the whole history each time.
+    Here the window holds 10~15 messages and its start jumps in steps of 6 (an even number,
+    so it always begins on a user message).
+    """
+    with _db_lock, sqlite3.connect(DB_PATH) as conn:
+        total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        offset = 0
+        if total > HISTORY_MIN_MESSAGES:
+            offset = ((total - HISTORY_MIN_MESSAGES) // HISTORY_WINDOW_STEP) * HISTORY_WINDOW_STEP
+        rows = conn.execute(
+            "SELECT role, content FROM messages ORDER BY id LIMIT -1 OFFSET ?", (offset,)
+        ).fetchall()
+    while rows and rows[0][0] != "user":  # chat templates expect user-first alternation
+        rows.pop(0)
+    return [{"role": r, "content": c} for r, c in rows]
+
+
+def _get_memories(limit: int = 15) -> list[dict[str, Any]]:
+    with _db_lock, sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT id, fact, created_at FROM memories ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [{"id": i, "fact": f, "created_at": t} for i, f, t in rows]
+
+
+def _add_memory(fact: str) -> None:
+    clean = fact.strip()
+    if not clean:
+        return
+    with _db_lock, sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO memories (fact, created_at) VALUES (?, ?)", (clean, time.time())
+        )
+        conn.commit()
+
+
+def _delete_memory(mem_id: int) -> None:
+    with _db_lock, sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM memories WHERE id = ?", (mem_id,))
+        conn.commit()
+
+
+def _clear_history() -> None:
+    with _db_lock, sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM messages")
+        conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+def _load_settings() -> dict[str, Any]:
+    cfg = dict(DEFAULT_SETTINGS)
+    if SETTINGS_PATH.exists():
+        try:
+            saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                cfg.update(saved)
+        except Exception:
+            pass
+    return cfg
+
+
+def _save_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    merged = _load_settings()
+    for k, v in cfg.items():
+        if k in DEFAULT_SETTINGS:
+            merged[k] = v
+    SETTINGS_PATH.write_text(
+        json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# SenseVoiceSmall CPU STT (Thread-safe, VRAM 0GB)
+# ---------------------------------------------------------------------------
+_stt_lock = threading.Lock()
+_stt_recognizer = None
+
+
+def _get_stt_recognizer():
+    global _stt_recognizer
+    if _stt_recognizer is not None:
+        return _stt_recognizer
+    import sherpa_onnx
+
+    model_file = SENSEVOICE_DIR / "model.int8.onnx"
+    if not model_file.exists():
+        model_file = SENSEVOICE_DIR / "model.onnx"
+    tokens_file = SENSEVOICE_DIR / "tokens.txt"
+    if not model_file.exists() or not tokens_file.exists():
+        raise FileNotFoundError(f"SenseVoiceSmall model not found in {SENSEVOICE_DIR}")
+
+    _stt_recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model=str(model_file),
+        tokens=str(tokens_file),
+        num_threads=4,
+        language="ko",
+        use_itn=True,
+        debug=False,
+        provider="cpu",
+    )
+    return _stt_recognizer
+
+
+def _decode_audio_bytes(raw: bytes) -> tuple[np.ndarray, int]:
+    # Fast path: 16-bit PCM WAV (what our clean JS recorder sends)
+    if len(raw) > 44 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        with wave.open(io.BytesIO(raw), "rb") as wf:
+            sr = wf.getframerate()
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            frames = wf.readframes(wf.getnframes())
+        if sw == 2:
+            arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+            if ch > 1:
+                arr = arr.reshape(-1, ch).mean(axis=1)
+            return arr, sr
+
+    # Fallback: decode webm/ogg/mp3 via PyAV
+    import av
+
+    container = av.open(io.BytesIO(raw))
+    resampler = av.audio.resampler.AudioResampler(format="flt", layout="mono", rate=16000)
+    chunks = []
+    for frame in container.decode(audio=0):
+        for r in resampler.resample(frame):
+            chunks.append(r.to_ndarray().reshape(-1))
+    for r in resampler.resample(None):
+        chunks.append(r.to_ndarray().reshape(-1))
+    container.close()
+    if not chunks:
+        return np.zeros(0, dtype=np.float32), 16000
+    return np.concatenate(chunks).astype(np.float32, copy=False), 16000
+
+
+_STT_NOISE_SET = {
+    "yeah", "yeah.", "the", "the.", "okay", "okay.", "ok", "ok.", "um", "uh",
+    "응", "어", "음", "아", "네", "예", "뭐", "뭐.", "2.", "1.",
+}
+_HANGUL_RE = re.compile(r"[가-힣]")
+
+
+def _transcribe_sync(raw: bytes) -> str:
+    samples, sr = _decode_audio_bytes(raw)
+    if samples.size < int(sr * 0.32):  # ignore < 0.32s clicks/pops
+        return ""
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    if rms < 0.008:  # ignore near-silence room hum
+        return ""
+    with _stt_lock:
+        rec = _get_stt_recognizer()
+        stream = rec.create_stream()
+        stream.accept_waveform(sr, samples)
+        rec.decode_stream(stream)
+        text = stream.result.text.strip()
+    # Strip any <|tag|> metadata emitted by SenseVoice
+    text = re.sub(r"<\|[^|]+\|>", "", text).strip()
+    if not text:
+        return ""
+    low = text.lower().strip(" .,!?;:")
+    if low in _STT_NOISE_SET or text.lower() in _STT_NOISE_SET:
+        return ""
+    # Reject short non-Korean hallucinations (e.g. random CJK/English noise bursts)
+    if not _HANGUL_RE.search(text) and len(low) < 8:
+        return ""
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Text Cleaning & Emotion Parsing & Edge-TTS
+# ---------------------------------------------------------------------------
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0000FE00-\U0000FE0F"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def _parse_reply(raw_text: str) -> tuple[str, str, str]:
+    text = raw_text.strip()
+    emotion = "neutral"
+    action = "none"
+
+    m = re.match(r"^\s*\[([a-zA-Z]+)(?::([a-zA-Z]+))?\]\s*", text)
+    if m:
+        tag = m.group(1).lower()
+        act = (m.group(2) or "none").lower()
+        if tag in VALID_EMOTIONS:
+            emotion = "pout" if tag == "angry" else tag
+        if act in VALID_ACTIONS:
+            action = act
+        text = text[m.end() :].strip()
+
+    # Remove any leftover brackets/stage directions/markdown/emojis
+    text = re.sub(r"\[[^\]]{1,24}\]", "", text)
+    text = re.sub(r"\*[^*]+\*", "", text)
+    text = re.sub(r"\([^)]{1,40}\)", "", text)
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    text = _EMOJI_RE.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text, emotion, action
+
+
+# ---------------------------------------------------------------------------
+# Supertonic 3 Local CPU TTS (ONNX, 44.1kHz, VRAM 0GB) + Edge-TTS Fallback
+# ---------------------------------------------------------------------------
+_tts_lock = threading.Lock()
+_supertonic_tts = None
+_supertonic_styles: dict[str, Any] = {}
+
+_EMOTION_SPEED_MULT = {
+    "excited": 1.06,
+    "happy": 1.02,
+    "curious": 1.01,
+    "neutral": 1.00,
+    "pout": 1.00,
+    "surprised": 1.04,
+    "shy": 0.95,
+    "sad": 0.92,
+}
+
+
+def _get_supertonic_tts():
+    global _supertonic_tts
+    if _supertonic_tts is not None:
+        return _supertonic_tts
+    from supertonic import TTS
+
+    _supertonic_tts = TTS(
+        model="supertonic-3",
+        model_dir=SUPERTONIC_DIR,
+        auto_download=True,
+        intra_op_num_threads=4,
+        inter_op_num_threads=1,
+    )
+    return _supertonic_tts
+
+
+def _sanitize_for_supertonic(text: str, tts) -> str:
+    cleaned = text.replace("~", " ").replace("…", "...").strip()
+    cleaned = re.sub(r"[ㅋㅎ]{2,}", "하하", cleaned)
+    cleaned = re.sub(r"[ㅠㅜ]{2,}", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return ""
+    try:
+        is_valid, unsupported = tts.model.text_processor.validate_text(cleaned)
+        if not is_valid and unsupported:
+            bad = set(unsupported)
+            cleaned = "".join(ch for ch in cleaned if ch not in bad)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    except Exception:
+        pass
+    return cleaned
+
+
+def _synthesize_supertonic_wav_sync(
+    text: str, voice_name: str, speed: float, total_steps: int
+) -> bytes:
+    import soundfile as sf
+
+    voice = voice_name if voice_name in SUPERTONIC_VOICES else "F1"
+    speed_clamped = max(0.75, min(1.6, float(speed)))
+    steps_clamped = max(5, min(12, int(total_steps)))
+
+    with _tts_lock:
+        tts = _get_supertonic_tts()
+        clean_text = _sanitize_for_supertonic(text, tts)
+        if not clean_text:
+            return b""
+        style = _supertonic_styles.get(voice)
+        if style is None:
+            style = tts.get_voice_style(voice)
+            _supertonic_styles[voice] = style
+        wav, _dur = tts.synthesize(
+            text=clean_text,
+            voice_style=style,
+            total_steps=steps_clamped,
+            speed=speed_clamped,
+            lang="ko",
+        )
+        sr = int(tts.sample_rate)
+
+    buf = io.BytesIO()
+    sf.write(buf, np.asarray(wav).squeeze(), sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
+async def _synthesize_edge_tts_mp3(text: str, cfg: dict[str, Any]) -> bytes:
+    if not text or not cfg.get("tts_enabled", True):
+        return b""
+    voice = str(cfg.get("tts_voice") or "ko-KR-SunHiNeural")
+    rate = str(cfg.get("tts_rate") or "+4%")
+    pitch = str(cfg.get("tts_pitch") or "+2Hz")
+    comm = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
+    buf = bytearray()
+    async for chunk in comm.stream():
+        if chunk["type"] == "audio":
+            buf.extend(chunk["data"])
+    return bytes(buf)
+
+
+async def _synthesize_audio(
+    text: str, cfg: dict[str, Any], emotion: str = "neutral"
+) -> tuple[bytes, str]:
+    if not text or not cfg.get("tts_enabled", True):
+        return b"", "audio/wav"
+
+    engine = str(cfg.get("tts_engine") or "supertonic").lower()
+    if engine == "supertonic":
+        try:
+            base_speed = float(cfg.get("supertonic_speed") or 1.08)
+            mult = _EMOTION_SPEED_MULT.get(emotion, 1.0)
+            voice = str(cfg.get("supertonic_voice") or "F1")
+            steps = int(cfg.get("supertonic_steps") or 8)
+            wav_bytes = await asyncio.to_thread(
+                _synthesize_supertonic_wav_sync, text, voice, base_speed * mult, steps
+            )
+            if wav_bytes:
+                return wav_bytes, "audio/wav"
+        except Exception as exc:
+            print(f"[deepsiki] Supertonic 3 warning (falling back to Edge-TTS): {exc}")
+
+    mp3_bytes = await _synthesize_edge_tts_mp3(text, cfg)
+    return mp3_bytes, "audio/mpeg"
+
+
+# ---------------------------------------------------------------------------
+# FastAPI App
+# ---------------------------------------------------------------------------
+app = FastAPI(title="Deepsiki Local Companion")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+async def _on_startup() -> None:
+    _init_db()
+    # Warm up STT, TTS and the LLM prompt cache in the background so the first reply is not
+    # the slow one (first ONNX run ~2x slower; first LLM turn re-reads the ~900-token prompt).
+    asyncio.create_task(asyncio.to_thread(_warmup_stt))
+    asyncio.create_task(asyncio.to_thread(_warmup_tts))
+    asyncio.create_task(asyncio.to_thread(_warmup_ocr))
+    asyncio.create_task(_warmup_llm())
+
+
+def _warmup_ocr() -> None:
+    """Start the PowerShell OCR worker now (~1s) instead of on the first screen look."""
+    if os.name != "nt":
+        return
+    try:
+        with _ocr_worker._lock:
+            if _ocr_worker._proc is None:
+                _ocr_worker._start()
+    except Exception as exc:
+        print(f"[deepsiki] OCR warm-up skipped: {exc}")
+
+
+def _warmup_stt() -> None:
+    try:
+        rec = _get_stt_recognizer()
+        with _stt_lock:
+            stream = rec.create_stream()
+            stream.accept_waveform(16000, np.zeros(8000, dtype=np.float32))
+            rec.decode_stream(stream)
+    except Exception as exc:
+        print(f"[deepsiki] STT warm-up skipped: {exc}")
+
+
+def _warmup_tts() -> None:
+    try:
+        cfg = _load_settings()
+        _get_supertonic_tts()
+        if str(cfg.get("tts_engine") or "supertonic").lower() == "supertonic":
+            _synthesize_supertonic_wav_sync(
+                "응, 나 여기 있어.",
+                str(cfg.get("supertonic_voice") or "F1"),
+                float(cfg.get("supertonic_speed") or 1.08),
+                int(cfg.get("supertonic_steps") or 8),
+            )
+    except Exception as exc:
+        print(f"[deepsiki] TTS warm-up skipped: {exc}")
+
+
+def _tiny_png_data_url(size: int = 64) -> str:
+    """A plain grey PNG built with the standard library (no Pillow in this venv)."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    raw = b"".join(b"\x00" + b"\x80\x80\x80" * size for _ in range(size))
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
+async def _warmup_llm() -> None:
+    """Pre-fill llama-server's prompt cache with system prompt + current history window."""
+    cfg = _load_settings()
+    if not _is_local_llm(cfg):
+        return
+    base = str(cfg.get("local_llm_url") or "http://127.0.0.1:8080/v1").rstrip("/")
+    health_url = (base[:-3] if base.endswith("/v1") else base) + "/health"
+    timeout = aiohttp.ClientTimeout(total=120)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for _ in range(90):
+                try:
+                    async with session.get(health_url) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    pass
+                await asyncio.sleep(2)
+            # 1) Vision warm-up: the first image after start-up pays ~10s of one-time GPU setup.
+            #    Done before the text warm-up because the single llama slot keeps only the last prompt.
+            endpoint, headers, payload = _build_llm_request(cfg, "안녕", _tiny_png_data_url())
+            payload["max_tokens"] = 1
+            t = time.perf_counter()
+            try:
+                async with session.post(endpoint, json=payload, headers=headers) as r:
+                    await r.read()
+                print(f"[deepsiki] vision encoder warmed in {round((time.perf_counter() - t) * 1000)}ms")
+            except Exception as exc:
+                print(f"[deepsiki] vision warm-up skipped: {exc}")
+
+            # 2) Text warm-up: pre-fill the prompt cache with system prompt + history window.
+            endpoint, headers, payload = _build_llm_request(cfg, "안녕")
+            payload["max_tokens"] = 1
+            t = time.perf_counter()
+            async with session.post(endpoint, json=payload, headers=headers) as r:
+                await r.read()
+            print(f"[deepsiki] LLM prompt cache warmed in {round((time.perf_counter() - t) * 1000)}ms")
+    except Exception as exc:
+        print(f"[deepsiki] LLM warm-up skipped: {exc}")
+
+
+class ChatRequest(BaseModel):
+    message: str
+    image_b64: Optional[str] = None
+    # Set by the overlay when it also saved a full-resolution capture for OCR.
+    screen_full: bool = False
+    cursor_x: Optional[int] = None  # mouse position in full-resolution capture pixels
+    cursor_y: Optional[int] = None
+
+
+class MemoryRequest(BaseModel):
+    fact: str
+
+
+class TtsPreviewRequest(BaseModel):
+    voice: str = "F1"
+    engine: str = "supertonic"
+    speed: float = 1.08
+    text: str = "안녕! 이 목소리 어때? 나랑 잘 어울리는 것 같아?"
+
+
+@app.get("/health")
+async def health():
+    cfg = _load_settings()
+    return {
+        "status": "ok",
+        "app": "deepsiki",
+        "stt_loaded": _stt_recognizer is not None,
+        "supertonic_loaded": _supertonic_tts is not None,
+        "tts_engine": cfg.get("tts_engine", "supertonic"),
+    }
+
+
+@app.post("/api/tts/preview")
+async def tts_preview(req: TtsPreviewRequest):
+    cfg = _load_settings()
+    preview_cfg = dict(cfg)
+    preview_cfg["tts_enabled"] = True
+    preview_cfg["tts_engine"] = req.engine or "supertonic"
+    preview_cfg["supertonic_voice"] = req.voice or "F1"
+    preview_cfg["supertonic_speed"] = req.speed or 1.08
+    t0 = time.perf_counter()
+    audio_bytes, mime = await _synthesize_audio(req.text.strip(), preview_cfg, "happy")
+    if not audio_bytes:
+        raise HTTPException(status_code=500, detail="TTS synthesis returned empty audio")
+    return {
+        "audio_b64": base64.b64encode(audio_bytes).decode("ascii"),
+        "audio_mime": mime,
+        "tts_ms": round((time.perf_counter() - t0) * 1000),
+    }
+
+
+@app.get("/api/settings")
+async def get_settings():
+    return _load_settings()
+
+
+@app.post("/api/settings")
+async def update_settings(payload: dict[str, Any]):
+    return _save_settings(payload)
+
+
+@app.get("/api/history")
+async def get_history():
+    return {"messages": _get_recent_messages(30), "memories": _get_memories(30)}
+
+
+@app.delete("/api/history")
+async def clear_history():
+    _clear_history()
+    return {"ok": True}
+
+
+@app.post("/api/memory")
+async def add_memory(req: MemoryRequest):
+    _add_memory(req.fact)
+    return {"ok": True, "memories": _get_memories(30)}
+
+
+@app.delete("/api/memory/{mem_id}")
+async def delete_memory(mem_id: int):
+    _delete_memory(mem_id)
+    return {"ok": True, "memories": _get_memories(30)}
+
+
+@app.post("/api/stt")
+async def stt_transcribe(file: UploadFile = File(...)):
+    raw = await file.read()
+    if not raw:
+        return JSONResponse({"text": ""})
+    t0 = time.perf_counter()
+    try:
+        text = await asyncio.to_thread(_transcribe_sync, raw)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"STT error: {exc}") from exc
+    return JSONResponse({"text": text, "elapsed_ms": round((time.perf_counter() - t0) * 1000)})
+
+
+# ---------------------------------------------------------------------------
+# Active window detection (Windows, ctypes only): gives the vision model a text anchor
+# such as "YouTube - Chrome" and lets the overlay notice app switches for free.
+# ---------------------------------------------------------------------------
+_SKIP_WINDOW_CLASSES = {
+    "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW",
+    "NotifyIconOverflowWindow", "Windows.UI.Core.CoreWindow", "TopLevelWindowForOverflowXamlIsland",
+}
+
+
+def _get_active_window_info() -> Optional[dict[str, str]]:
+    """Topmost real app window the user is looking at, skipping our own overlay and the shell."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        dwmapi = ctypes.WinDLL("dwmapi")
+        user32.GetTopWindow.restype = wintypes.HWND
+        user32.GetTopWindow.argtypes = [wintypes.HWND]
+        user32.GetWindow.restype = wintypes.HWND
+        user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+
+        def text_of(hwnd) -> str:
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return ""
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            return buf.value.strip()
+
+        def class_of(hwnd) -> str:
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, buf, 256)
+            return buf.value
+
+        def exe_of(hwnd) -> str:
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # QUERY_LIMITED_INFORMATION
+            if not hproc:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = wintypes.DWORD(1024)
+                if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                    return buf.value
+                return ""
+            finally:
+                kernel32.CloseHandle(hproc)
+
+        hwnd = user32.GetTopWindow(None)
+        for _ in range(600):
+            if not hwnd:
+                break
+            if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+                cloaked = wintypes.DWORD(0)
+                dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+                rect = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                big_enough = (rect.right - rect.left) >= 300 and (rect.bottom - rect.top) >= 200
+                title = text_of(hwnd)
+                if not cloaked.value and big_enough and title and class_of(hwnd) not in _SKIP_WINDOW_CLASSES:
+                    exe_path = exe_of(hwnd)
+                    if "desktop_overlay" not in exe_path.lower():
+                        return {"title": title[:160], "process": Path(exe_path).name if exe_path else ""}
+            hwnd = user32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
+    except Exception as exc:
+        print(f"[deepsiki] active window lookup failed: {exc}")
+    return None
+
+
+def _screen_note() -> str:
+    info = _get_active_window_info()
+    if not info:
+        return ""
+    return f"{info['title']} ({info['process']})" if info["process"] else info["title"]
+
+
+# ---------------------------------------------------------------------------
+# Screen OCR (Windows built-in OCR via a long-lived PowerShell worker, CPU only)
+# The 4B vision model reads only ~5 of 12 video titles from a 1280px screenshot; OCR on the
+# full-resolution capture reads them all in ~0.25s, so the exact on-screen text goes into the
+# prompt next to the image and the image is left for scenes, colours and layout.
+# ---------------------------------------------------------------------------
+OCR_WORKER_SCRIPT = Path(__file__).resolve().parent / "ocr_worker.ps1"
+SCREEN_FULL_PATH = DATA_DIR / "last_screen_full.png"  # written by the overlay on each screen look
+OCR_MAX_CHARS = 500  # every extra prompt token delays the first word (~3ms/token)
+OCR_NEAR_CURSOR_PX = 320
+
+
+class _OcrWorker:
+    def __init__(self) -> None:
+        self._proc: Optional[Any] = None
+        self._lines: Any = None
+        self._lock = threading.Lock()
+
+    def _start(self) -> None:
+        import queue
+        import subprocess
+
+        self._proc = subprocess.Popen(
+            [
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(OCR_WORKER_SCRIPT),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self._lines = queue.Queue()
+        proc, lines = self._proc, self._lines
+
+        def pump() -> None:
+            for raw in iter(proc.stdout.readline, b""):
+                lines.put(raw.decode("utf-8", "ignore").lstrip("﻿").rstrip("\r\n"))
+            lines.put(None)
+
+        threading.Thread(target=pump, daemon=True).start()
+        if self._next_line(20.0) != "<<READY>>":
+            raise RuntimeError("OCR worker did not start")
+
+    def _next_line(self, timeout: float) -> Optional[str]:
+        return self._lines.get(timeout=timeout)
+
+    def _stop(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+        self._proc = None
+
+    def recognize(self, image_path: Path, timeout: float = 6.0) -> list[tuple[int, int, int, int, str]]:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._start()
+            try:
+                self._proc.stdin.write((str(image_path) + "\n").encode("utf-8"))
+                self._proc.stdin.flush()
+                out: list[tuple[int, int, int, int, str]] = []
+                deadline = time.monotonic() + timeout
+                while True:
+                    line = self._next_line(max(0.1, deadline - time.monotonic()))
+                    if line is None:
+                        raise RuntimeError("OCR worker exited")
+                    if line == "<<END>>":
+                        return out
+                    if line.startswith("<<ERR>>"):
+                        raise RuntimeError(line)
+                    parts = line.split("\t", 4)
+                    if len(parts) == 5:
+                        x, y, w, h = (int(float(v)) for v in parts[:4])
+                        out.append((x, y, w, h, parts[4].strip()))
+            except Exception:
+                self._stop()  # next call starts a fresh worker
+                raise
+
+
+_ocr_worker = _OcrWorker()
+
+
+def _format_ocr(
+    lines: list[tuple[int, int, int, int, str]], cursor: Optional[tuple[int, int]]
+) -> tuple[str, list[str]]:
+    lines = [ln for ln in lines if len(ln[4]) >= 2]
+    if not lines:
+        return "", []
+    heights = sorted(ln[3] for ln in lines)
+    row_h = max(10, heights[len(heights) // 2])
+
+    # Reading order with grid rows kept together: "제목A | 제목B | 제목C"
+    rows: dict[int, list[tuple[int, int, int, int, str]]] = {}
+    for ln in sorted(lines, key=lambda ln: ln[1]):
+        rows.setdefault(round(ln[1] / row_h), []).append(ln)
+    body: list[str] = []
+    used = 0
+    for key in sorted(rows):
+        text = " | ".join(ln[4] for ln in sorted(rows[key], key=lambda ln: ln[0]))
+        if used + len(text) > OCR_MAX_CHARS:
+            body.append("…")
+            break
+        body.append(text)
+        used += len(text) + 1
+
+    near: list[str] = []
+    if cursor:
+        cx, cy = cursor
+
+        def dist(ln: tuple[int, int, int, int, str]) -> float:
+            x, y, w, h, _ = ln
+            dx = max(x - cx, 0, cx - (x + w))
+            dy = max(y - cy, 0, cy - (y + h))
+            if y > cy:
+                dy *= 0.7  # captions usually sit under the thing being pointed at (thumbnails)
+            return (dx * dx + dy * dy) ** 0.5
+
+        near = [ln[4] for ln in sorted(lines, key=dist) if dist(ln) <= OCR_NEAR_CURSOR_PX][:2]
+
+    # The pointer hint goes last, right before the user's words: the small model follows the
+    # most recent instruction best.
+    parts = ["[화면 글자 인식 결과 (위에서 아래, 같은 줄은 | 로 구분)]\n" + "\n".join(body)]
+    if near:
+        parts.append(
+            f"[마우스 바로 옆 글자: {' / '.join(near)}] "
+            "사용자가 '이거', '이건', '여기'라고 하면 바로 이걸 말하는 거야."
+        )
+    return "\n".join(parts), near
+
+
+def _screen_ocr_text(cursor: Optional[tuple[int, int]]) -> tuple[str, list[str]]:
+    try:
+        if not SCREEN_FULL_PATH.exists() or time.time() - SCREEN_FULL_PATH.stat().st_mtime > 20:
+            return "", []  # no fresh full-resolution capture for this request
+        t = time.perf_counter()
+        lines = _ocr_worker.recognize(SCREEN_FULL_PATH)
+        text, near = _format_ocr(lines, cursor)
+        print(f"[deepsiki] OCR {len(lines)} lines in {round((time.perf_counter() - t) * 1000)}ms")
+        return text, near
+    except Exception as exc:
+        print(f"[deepsiki] OCR skipped: {exc}")
+        return "", []
+
+
+@app.get("/api/screen/active")
+async def screen_active():
+    info = await asyncio.to_thread(_get_active_window_info)
+    return info or {"title": "", "process": ""}
+
+
+_DEICTIC_RE = re.compile(r"(이거|이건|이게|이걸|여기|저거|저건|저게|얘|이 영상|이 사진|이 글)")
+
+
+async def _screen_context(req: "ChatRequest", user_msg: str) -> tuple[str, str, str]:
+    """(active window title, OCR text, message for the prompt) for a screen-look request.
+
+    When the user says "이거/여기", the text right next to the mouse is written into their
+    sentence itself ("이거('아이유 밤편지') 뭐야?"): the 4B model ignores a separate hint and
+    picks whatever matches its own persona instead. History keeps the original words.
+    """
+    if not req.image_b64:
+        return "", "", user_msg
+    cursor = (
+        (req.cursor_x, req.cursor_y)
+        if req.cursor_x is not None and req.cursor_y is not None
+        else None
+    )
+    note_task = asyncio.to_thread(_screen_note)
+    ocr_task = (
+        asyncio.to_thread(_screen_ocr_text, cursor)
+        if req.screen_full
+        else asyncio.sleep(0, ("", []))
+    )
+    note, (ocr_text, near) = await asyncio.gather(note_task, ocr_task)
+    prompt_msg = user_msg
+    m = _DEICTIC_RE.search(user_msg)
+    if m and near:
+        prompt_msg = f"{user_msg[: m.end()]}('{near[0][:60]}'){user_msg[m.end():]}"
+    return note, ocr_text, prompt_msg
+
+
+def _is_local_llm(cfg: dict[str, Any]) -> bool:
+    return not (cfg.get("llm_mode") == "api" and cfg.get("api_llm_key"))
+
+
+def _history_user_text(user_msg: str, has_image: bool, screen_note: str) -> str:
+    """What gets stored in history for a turn: images are dropped, so keep a text trace of
+    what was on screen so follow-ups like "아까 그거 뭐였지?" still have context."""
+    if not has_image:
+        return user_msg
+    return f"{user_msg} (화면 보여줌: {screen_note})" if screen_note else f"{user_msg} (화면 보여줌)"
+
+
+def _build_llm_request(
+    cfg: dict[str, Any],
+    user_msg: str,
+    image_b64: Optional[str] = None,
+    screen_note: str = "",
+    ocr_text: str = "",
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Build an OpenAI-compatible chat request.
+
+    Message order is chosen so llama-server's prompt cache can reuse as much as possible:
+      1) static persona + rules
+      2) history window whose start only moves every few turns (_get_history_window)
+      3) long-term memories + current user turn (+ optional screen image, never kept)
+    """
+    persona = str(cfg.get("persona_prompt") or DEFAULT_PERSONA_PROMPT).strip()
+    system_prompt = SYSTEM_RULES_TEMPLATE.format(persona_prompt=persona)
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    messages.extend(_get_history_window())
+
+    memories = _get_memories(10)
+    memory_block = ""
+    if memories:
+        mem_lines = "\n".join(f"- {m['fact']}" for m in memories)
+        memory_block = f"[기억해둘 정보]\n{mem_lines}\n\n"
+
+    user_text = f"{memory_block}{user_msg}" if memory_block else user_msg
+    if image_b64:
+        anchor = f"맨 앞 창: {screen_note}. " if screen_note else ""
+        ocr_block = f"{ocr_text}\n" if ocr_text else ""
+        user_text = (
+            f"[사용자 화면 이미지 첨부. {anchor}글자는 아래 인식 결과를 정확한 것으로 믿고, 이미지는 장면과 "
+            f"분위기를 보는 데 써. 화면 전체를 설명하지 말고 하나만 콕 집어서 반응해. 안 보이는 건 지어내지 마.]\n"
+            f"{ocr_block}{user_text}"
+        )
+        img_url = (
+            image_b64 if image_b64.startswith("data:") else f"data:image/jpeg;base64,{image_b64}"
+        )
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text},
+                    {"type": "image_url", "image_url": {"url": img_url}},
+                ],
+            }
+        )
+    else:
+        messages.append({"role": "user", "content": user_text})
+
+    if _is_local_llm(cfg):
+        base_url = str(cfg.get("local_llm_url") or "http://127.0.0.1:8080/v1").rstrip("/")
+        model_id = str(cfg.get("local_llm_model") or "gemma-4-E4B-it-Q4_K_M")
+        api_key = "local-no-key"
+    else:
+        base_url = str(cfg.get("api_llm_url") or "https://api.deepseek.com/v1").rstrip("/")
+        model_id = str(cfg.get("api_llm_model") or "deepseek-chat")
+        api_key = str(cfg.get("api_llm_key") or "")
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "messages": messages,
+        "max_tokens": int(cfg.get("max_tokens") or 110),
+        "temperature": float(cfg.get("temperature") or 0.72),
+    }
+    if _is_local_llm(cfg):
+        payload["cache_prompt"] = True
+    return f"{base_url}/chat/completions", headers, payload
+
+
+@app.post("/api/chat")
+async def chat(req: ChatRequest):
+    user_msg = req.message.strip()
+    if not user_msg:
+        raise HTTPException(status_code=400, detail="Empty message")
+
+    cfg = _load_settings()
+    t0 = time.perf_counter()
+    screen_note, ocr_text, prompt_msg = await _screen_context(req, user_msg)
+    endpoint, headers, payload = _build_llm_request(
+        cfg, prompt_msg, req.image_b64, screen_note, ocr_text
+    )
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=45)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(endpoint, json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    err_txt = await resp.text()
+                    raise HTTPException(
+                        status_code=502, detail=f"LLM HTTP {resp.status}: {err_txt[:200]}"
+                    )
+                data = await resp.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LLM connection failed: {exc}") from exc
+
+    raw_reply = (
+        data.get("choices", [{}])[0].get("message", {}).get("content") or ""
+    )
+    reply_text, emotion, action = _parse_reply(raw_reply)
+    if not reply_text:
+        reply_text = "응? 방금 잠깐 딴생각했어, 다시 말해줄래?"
+
+    _save_message("user", _history_user_text(user_msg, bool(req.image_b64), screen_note))
+    _save_message("assistant", reply_text, emotion)
+
+    llm_ms = round((time.perf_counter() - t0) * 1000)
+
+    # Synthesize TTS audio (Supertonic 3 CPU 44.1kHz WAV by default, VRAM 0GB)
+    t_tts = time.perf_counter()
+    audio_b64 = ""
+    audio_mime = "audio/wav"
+    try:
+        audio_bytes, audio_mime = await _synthesize_audio(reply_text, cfg, emotion)
+        if audio_bytes:
+            audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+    except Exception as exc:
+        print(f"[deepsiki] TTS warning: {exc}")
+    tts_ms = round((time.perf_counter() - t_tts) * 1000)
+
+    return {
+        "text": reply_text,
+        "emotion": emotion,
+        "action": action,
+        "audio_b64": audio_b64,
+        "audio_mime": audio_mime,
+        "llm_ms": llm_ms,
+        "tts_ms": tts_ms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Streaming chat: LLM tokens -> sentences -> TTS, pipelined
+# ---------------------------------------------------------------------------
+# The first sentence is spoken while the LLM is still writing the rest, and its face changes
+# as soon as the leading [emotion:action] tag arrives, instead of waiting for the whole reply.
+_LEADING_TAG_RE = re.compile(r"^\s*\[([a-zA-Z]+)(?::([a-zA-Z]+))?\]\s*")
+_SENTENCE_END_RE = re.compile(r"[.!?…。！？]+['\"”’)\]]*(?=\s)|\n+")
+MIN_SENTENCE_CHARS = 6  # shorter pieces ("와 진짜?") are merged with the next sentence
+MAX_SPOKEN_SENTENCES = 3  # avoid cutting off the punchline on 2-sentence lead-ins
+
+
+def _split_leading_tag(raw: str, final: bool = False) -> Optional[tuple[str, str, str]]:
+    """Return (emotion, action, text_after_tag), or None while the tag is still incomplete."""
+    s = raw.lstrip()
+    if not s:
+        return ("neutral", "none", "") if final else None
+    if not s.startswith("["):
+        return "neutral", "none", raw
+    if "]" not in s:
+        if len(s) < 40 and not final:
+            return None
+        return "neutral", "none", raw
+    m = _LEADING_TAG_RE.match(raw)
+    if not m:
+        return "neutral", "none", raw[raw.index("]") + 1 :]
+    tag = m.group(1).lower()
+    act = (m.group(2) or "none").lower()
+    emotion = ("pout" if tag == "angry" else tag) if tag in VALID_EMOTIONS else "neutral"
+    action = act if act in VALID_ACTIONS else "none"
+    return emotion, action, raw[m.end() :]
+
+
+def _pop_sentences(buf: str, final: bool) -> tuple[list[str], str]:
+    """Cut finished sentences off the front of buf; return (sentences, remainder)."""
+    out: list[str] = []
+    start = 0
+    for m in _SENTENCE_END_RE.finditer(buf):
+        piece = buf[start : m.end()].strip()
+        if len(piece) >= MIN_SENTENCE_CHARS:
+            out.append(piece)
+            start = m.end()
+    rest = buf[start:]
+    if final and rest.strip():
+        out.append(rest.strip())
+        rest = ""
+    return out, rest
+
+
+async def _iter_llm_deltas(endpoint: str, headers: dict[str, str], payload: dict[str, Any]):
+    timeout = aiohttp.ClientTimeout(total=60, sock_read=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(endpoint, json=payload, headers=headers) as resp:
+            if resp.status != 200:
+                err_txt = await resp.text()
+                raise RuntimeError(f"LLM HTTP {resp.status}: {err_txt[:200]}")
+            async for raw_line in resp.content:
+                line = raw_line.decode("utf-8", "ignore").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                delta = (choices[0].get("delta") or {}).get("content") or ""
+                if delta:
+                    yield delta
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(req: ChatRequest):
+    """NDJSON stream of events, one JSON object per line:
+    {"type":"meta","emotion","action"}                       as soon as the tag is parsed
+    {"type":"sentence","index","text","audio_b64","audio_mime","tts_ms"}  per sentence, in order
+    {"type":"done","text","emotion","action", timings...}    at the end
+    {"type":"error","detail"}                                 if the LLM failed before any text
+    """
+    user_msg = req.message.strip()
+    if not user_msg:
+        raise HTTPException(status_code=400, detail="Empty message")
+
+    cfg = _load_settings()
+    screen_note, ocr_text, prompt_msg = await _screen_context(req, user_msg)
+    endpoint, headers, payload = _build_llm_request(
+        cfg, prompt_msg, req.image_b64, screen_note, ocr_text
+    )
+    payload["stream"] = True
+    t0 = time.perf_counter()
+
+    def elapsed_ms() -> int:
+        return round((time.perf_counter() - t0) * 1000)
+
+    events: asyncio.Queue = asyncio.Queue()
+    sentences: asyncio.Queue = asyncio.Queue()
+    state: dict[str, Any] = {
+        "emotion": "neutral",
+        "action": "none",
+        "texts": [],
+        "first_token_ms": None,
+        "llm_ms": None,
+        "first_audio_ms": None,
+        "error": None,
+    }
+
+    async def produce() -> None:
+        raw_head = ""
+        body = ""
+        tag_done = False
+
+        async def start_body(result: tuple[str, str, str]) -> str:
+            emotion, action, rest = result
+            state["emotion"], state["action"] = emotion, action
+            await events.put({"type": "meta", "emotion": emotion, "action": action})
+            return rest
+
+        def flush(final: bool) -> None:
+            nonlocal body
+            parts, body = _pop_sentences(body, final)
+            for part in parts:
+                clean, _, _ = _parse_reply(part)
+                if clean:
+                    state["texts"].append(clean)
+                    sentences.put_nowait(clean)
+
+        try:
+            deltas = _iter_llm_deltas(endpoint, headers, payload)
+            try:
+                async for delta in deltas:
+                    if state["first_token_ms"] is None:
+                        state["first_token_ms"] = elapsed_ms()
+                    if not tag_done:
+                        raw_head += delta
+                        result = _split_leading_tag(raw_head)
+                        if result is None:
+                            continue
+                        body = await start_body(result)
+                        tag_done = True
+                    else:
+                        body += delta
+                    flush(False)
+                    if len(state["texts"]) >= MAX_SPOKEN_SENTENCES:
+                        body = ""  # drop the unfinished rest; leaving the loop closes the LLM stream
+                        break
+            finally:
+                await deltas.aclose()  # closes the HTTP stream so llama-server stops generating
+            if not tag_done:
+                body = await start_body(_split_leading_tag(raw_head, final=True))
+            flush(True)
+            state["llm_ms"] = elapsed_ms()
+        except Exception as exc:  # keep whatever was already spoken
+            state["error"] = str(exc)
+            flush(True)
+        finally:
+            await sentences.put(None)
+
+    async def speak() -> None:
+        index = 0
+        while True:
+            text = await sentences.get()
+            if text is None:
+                break
+            t_tts = time.perf_counter()
+            audio_b64, audio_mime = "", "audio/wav"
+            try:
+                audio_bytes, audio_mime = await _synthesize_audio(text, cfg, state["emotion"])
+                if audio_bytes:
+                    audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+            except Exception as exc:
+                print(f"[deepsiki] TTS warning: {exc}")
+            if audio_b64 and state["first_audio_ms"] is None:
+                state["first_audio_ms"] = elapsed_ms()
+            await events.put(
+                {
+                    "type": "sentence",
+                    "index": index,
+                    "text": text,
+                    "audio_b64": audio_b64,
+                    "audio_mime": audio_mime,
+                    "tts_ms": round((time.perf_counter() - t_tts) * 1000),
+                }
+            )
+            index += 1
+        await events.put(None)
+
+    async def stream():
+        tasks = [asyncio.create_task(produce()), asyncio.create_task(speak())]
+        try:
+            while True:
+                ev = await events.get()
+                if ev is None:
+                    break
+                yield json.dumps(ev, ensure_ascii=False) + "\n"
+
+            full_text = " ".join(state["texts"]).strip()
+            if not full_text:
+                if state["error"]:
+                    print(f"[deepsiki] LLM stream error: {state['error']}")
+                    yield json.dumps(
+                        {"type": "error", "detail": state["error"]}, ensure_ascii=False
+                    ) + "\n"
+                    return
+                full_text = "응? 방금 잠깐 딴생각했어, 다시 말해줄래?"
+                audio_bytes, audio_mime = await _synthesize_audio(full_text, cfg, "neutral")
+                yield json.dumps(
+                    {
+                        "type": "sentence",
+                        "index": 0,
+                        "text": full_text,
+                        "audio_b64": base64.b64encode(audio_bytes).decode("ascii"),
+                        "audio_mime": audio_mime,
+                        "tts_ms": 0,
+                    },
+                    ensure_ascii=False,
+                ) + "\n"
+
+            _save_message("user", _history_user_text(user_msg, bool(req.image_b64), screen_note))
+            _save_message("assistant", full_text, state["emotion"])
+            done = {
+                "type": "done",
+                "text": full_text,
+                "emotion": state["emotion"],
+                "action": state["action"],
+                "first_token_ms": state["first_token_ms"],
+                "first_audio_ms": state["first_audio_ms"],
+                "llm_ms": state["llm_ms"],
+                "total_ms": elapsed_ms(),
+            }
+            print(
+                f"[deepsiki] stream: first_token={done['first_token_ms']}ms "
+                f"first_audio={done['first_audio_ms']}ms llm={done['llm_ms']}ms "
+                f"total={done['total_ms']}ms sentences={len(state['texts'])}"
+            )
+            yield json.dumps(done, ensure_ascii=False) + "\n"
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+
+    return StreamingResponse(
+        stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/")
+async def index():
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.environ.get("DEEPSIKI_PORT", "48920"))
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
