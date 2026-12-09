@@ -218,7 +218,7 @@ const LAST_SCREEN_FULL_PATH = path.join(__dirname, "..", "deepsiki_app", "data",
 // (content protection = WDA_EXCLUDEFROMCAPTURE on Windows 10 2004+), so the vision model
 // reacts to what the user is doing instead of to the avatar. The last capture is kept at
 // deepsiki_app/data/last_screen.jpg (overwritten each time) to check what she actually saw.
-// Returns { image_b64 (1280px JPEG for the vision model), screen_full (true when the
+// Returns { image_b64 (768px JPEG for the vision model: same tokens as 1280px, ~3-5s faster), screen_full (true when the
 // full-resolution PNG for OCR was written), cursor_x/cursor_y (mouse in full-res pixels) }.
 ipcMain.handle("overlay:capture-screen", async () => {
   const cursorPoint = screen.getCursorScreenPoint();
@@ -247,7 +247,7 @@ ipcMain.handle("overlay:capture-screen", async () => {
       screenFull = true;
     } catch (_) {}
 
-    const small = full.resize({ width: 1280, quality: "good" });
+    const small = full.resize({ width: 768, quality: "good" });
     const jpeg = small.toJPEG(80);
     fs.promises.writeFile(LAST_SCREEN_PATH, jpeg).catch(() => {});
 
