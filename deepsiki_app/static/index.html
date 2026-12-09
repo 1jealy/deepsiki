@@ -140,6 +140,36 @@
       </div>
 
       <div class="field-row">
+        <label>실시간 웹 검색</label>
+        <input id="set-web-search-enabled" type="checkbox" checked />
+      </div>
+
+      <div class="field-row">
+        <label>PC · 앱 · 마우스 조작 허용</label>
+        <input id="set-pc-control-enabled" type="checkbox" checked />
+      </div>
+
+      <div class="field-row">
+        <label>브라우저 에이전트</label>
+        <input id="set-browser-agent-enabled" type="checkbox" checked />
+      </div>
+
+      <div class="field-row">
+        <label>브라우저 연결 방식</label>
+        <div class="seg-control">
+          <button type="button" class="browser-seg-btn active" data-bmode="dedicated">전용 창</button>
+          <button type="button" class="browser-seg-btn" data-bmode="cdp">기존(9222)</button>
+        </div>
+      </div>
+
+      <div id="cdp-fields" class="hidden">
+        <div class="field-col">
+          <label>기존 브라우저 CDP 주소</label>
+          <input id="set-browser-cdp-url" type="text" placeholder="http://127.0.0.1:9222" />
+        </div>
+      </div>
+
+      <div class="field-row">
         <label>자동 화면 반응 (변화 감지 시 선톡)</label>
         <input id="set-auto-screen" type="checkbox" />
       </div>

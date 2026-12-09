@@ -32,6 +32,11 @@
     supertonic_voice: "F1",
     supertonic_speed: 1.08,
     subtitle_enabled: true,
+    web_search_enabled: true,
+    pc_control_enabled: true,
+    browser_agent_enabled: true,
+    browser_agent_mode: "dedicated",
+    browser_cdp_url: "http://127.0.0.1:9222",
     bubble_enabled: false,
     auto_screen_watch: false,
     auto_screen_cooldown_sec: 75,
@@ -272,19 +277,27 @@
   // -------------------------------------------------------------------------
   // 2. Speech Bubble & Audio Playback (with Lip-Sync)
   // -------------------------------------------------------------------------
-  function showSubtitle(text, autoHideMs = 0) {
+  function showSubtitle(text, autoHideMs = 0, isThinking = false) {
     if (!subtitleBox || !subtitleTextEl) return;
     clearTimeout(subtitleHideTimer);
     if (settings.subtitle_enabled === false || !text) {
       subtitleBox.classList.add("hidden");
+      subtitleBox.classList.remove("thinking");
+      subtitleTextEl.classList.remove("thinking-dots");
       return;
     }
     subtitleTextEl.textContent = text;
+    subtitleBox.classList.toggle("thinking", isThinking);
+    subtitleTextEl.classList.toggle("thinking-dots", isThinking);
     subtitleBox.classList.remove("hidden");
     positionUiAroundAvatar();
     if (autoHideMs > 0) {
       subtitleHideTimer = setTimeout(() => {
-        if (!isSpeaking && !isBusy) subtitleBox.classList.add("hidden");
+        if (!isSpeaking && !isBusy) {
+          subtitleBox.classList.add("hidden");
+          subtitleBox.classList.remove("thinking");
+          subtitleTextEl.classList.remove("thinking-dots");
+        }
       }, autoHideMs);
     }
   }
@@ -293,7 +306,11 @@
     if (!subtitleBox) return;
     clearTimeout(subtitleHideTimer);
     subtitleHideTimer = setTimeout(() => {
-      if (!isSpeaking && !isBusy) subtitleBox.classList.add("hidden");
+      if (!isSpeaking && !isBusy) {
+        subtitleBox.classList.add("hidden");
+        subtitleBox.classList.remove("thinking");
+        if (subtitleTextEl) subtitleTextEl.classList.remove("thinking-dots");
+      }
     }, ms);
   }
 
@@ -392,7 +409,7 @@
   // -------------------------------------------------------------------------
   // 3. Chat Pipeline (+ Emotion/Action + 3-Way Screen Recognition)
   // -------------------------------------------------------------------------
-  const SCREEN_INTENT_RE = /(화면|이거\s*봐|여기\s*봐|모니터|스크린|지금\s*뭐\s*(하|보|켜)|보여\?|보고\s*있)/;
+  const SCREEN_INTENT_RE = /(화면|이거\s*봐|여기\s*봐|모니터|스크린|지금\s*뭐\s*(하|보|켜)|보여\?|보고\s*있|눌러\s*줘|눌러줘|클릭해)/;
 
   async function sendMessage(text, fromVoice = false, forceScreen = false) {
     const clean = (text || "").trim();
@@ -401,9 +418,16 @@
     stopPlayback();
 
     if (animator) animator.setState("thinking");
-    showBubble("생각 중", fromVoice ? clean : "", 0, true);
-
-    const wantsScreen = forceScreen || screenArmed || SCREEN_INTENT_RE.test(clean);
+    const wantsBrowser = /(브라우저|페이지\s*(?:요약|읽어)|사이트\s*(?:들어가|열어서)|유튜브.*(?:틀어|재생)|들어가서.*(?:눌러|찾아|읽어))/.test(clean);
+    const wantsScreen = !wantsBrowser && (forceScreen || screenArmed || SCREEN_INTENT_RE.test(clean));
+    const thinkingLabel = wantsBrowser
+      ? "브라우저 조작하는 중"
+      : wantsScreen
+        ? "화면 보며 생각하는 중"
+        : "답변 생각하는 중";
+    dockEl.classList.add("thinking");
+    showSubtitle(thinkingLabel, 0, true);
+    showBubble(thinkingLabel, fromVoice ? clean : "", 0, true);
     let imageB64 = null;
     let screenExtra = {};
     if (wantsScreen) {
@@ -454,11 +478,13 @@
                 firstAudioLogged = true;
                 console.info(`[deepsiki] first audio after ${Math.round(performance.now() - tStart)}ms`);
               }
-              showSubtitle(sentenceText);
+              showSubtitle(sentenceText, 0, false);
+              dockEl.classList.remove("thinking");
               return playAudioBase64(ev.audio_b64, ev.audio_mime || "audio/wav");
             });
           } else {
-            showSubtitle(ev.text, 4500);
+            dockEl.classList.remove("thinking");
+            showSubtitle(ev.text, 4500, false);
           }
         } else if (ev.type === "error") {
           streamError = ev.detail || "LLM error";
@@ -466,6 +492,11 @@
           console.info(
             `[deepsiki] reply timings: first_token=${ev.first_token_ms}ms first_audio=${ev.first_audio_ms}ms total=${ev.total_ms}ms`
           );
+          if (ev.memories_added && ev.memories_added.length > 0) {
+            fetch("/api/history").then((r) => (r.ok ? r.json() : null)).then((h) => {
+              if (h && h.memories) renderMemories(h.memories);
+            }).catch(() => {});
+          }
         }
       });
 
@@ -485,10 +516,12 @@
         animator.setState("idle");
         animator.setEmotion("sad", "tilt", 5000);
       }
+      showSubtitle("어, 두뇌 연결이 잠깐 끊겼어. 로컬 LLM이 켜져 있는지 확인해 줄래?", 5000, false);
       showBubble("어, 두뇌 연결이 잠깐 끊겼어. 로컬 LLM이 켜져 있는지 확인해 줄래?", "", 6000);
       console.error(err);
     } finally {
       isBusy = false;
+      dockEl.classList.remove("thinking");
     }
   }
 
@@ -733,8 +766,10 @@
   // -------------------------------------------------------------------------
   const segBtns = Array.from(document.querySelectorAll(".seg-btn"));
   const ttsSegBtns = Array.from(document.querySelectorAll(".tts-seg-btn"));
+  const browserSegBtns = Array.from(document.querySelectorAll(".browser-seg-btn"));
   const apiFields = document.getElementById("api-fields");
   const supertonicFields = document.getElementById("supertonic-fields");
+  const cdpFields = document.getElementById("cdp-fields");
   const setApiUrl = document.getElementById("set-api-url");
   const setApiModel = document.getElementById("set-api-model");
   const setApiKey = document.getElementById("set-api-key");
@@ -744,6 +779,10 @@
   const speedVal = document.getElementById("speed-val");
   const btnTtsPreview = document.getElementById("btn-tts-preview");
   const setSubtitleEnabled = document.getElementById("set-subtitle-enabled");
+  const setWebSearchEnabled = document.getElementById("set-web-search-enabled");
+  const setPcControlEnabled = document.getElementById("set-pc-control-enabled");
+  const setBrowserAgentEnabled = document.getElementById("set-browser-agent-enabled");
+  const setBrowserCdpUrl = document.getElementById("set-browser-cdp-url");
   const setBubbleEnabled = document.getElementById("set-bubble-enabled");
   const setAutoScreen = document.getElementById("set-auto-screen");
   const setPersonaPrompt = document.getElementById("set-persona-prompt");
@@ -772,6 +811,13 @@
     setApiKey.value = settings.api_llm_key || "";
     setTtsEnabled.checked = settings.tts_enabled !== false;
     if (setSubtitleEnabled) setSubtitleEnabled.checked = settings.subtitle_enabled !== false;
+    if (setWebSearchEnabled) setWebSearchEnabled.checked = settings.web_search_enabled !== false;
+    if (setPcControlEnabled) setPcControlEnabled.checked = settings.pc_control_enabled !== false;
+    if (setBrowserAgentEnabled) setBrowserAgentEnabled.checked = settings.browser_agent_enabled !== false;
+    const bmode = settings.browser_agent_mode || "dedicated";
+    browserSegBtns.forEach((b) => b.classList.toggle("active", b.dataset.bmode === bmode));
+    if (cdpFields) cdpFields.classList.toggle("hidden", bmode !== "cdp");
+    if (setBrowserCdpUrl) setBrowserCdpUrl.value = settings.browser_cdp_url || "http://127.0.0.1:9222";
     if (setBubbleEnabled) setBubbleEnabled.checked = Boolean(settings.bubble_enabled);
     if (setAutoScreen) setAutoScreen.checked = Boolean(settings.auto_screen_watch);
     if (setPersonaPrompt) setPersonaPrompt.value = settings.persona_prompt || "";
@@ -863,6 +909,13 @@
     });
   });
 
+  browserSegBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      settings.browser_agent_mode = btn.dataset.bmode;
+      syncSettingsUI();
+    });
+  });
+
   if (setSupertonicSpeed) {
     setSupertonicSpeed.addEventListener("input", () => {
       if (speedVal) speedVal.textContent = `${Number(setSupertonicSpeed.value).toFixed(2)}x`;
@@ -919,6 +972,11 @@
       supertonic_voice: setSupertonicVoice ? setSupertonicVoice.value : "F1",
       supertonic_speed: setSupertonicSpeed ? Number(setSupertonicSpeed.value) : 1.08,
       subtitle_enabled: setSubtitleEnabled ? setSubtitleEnabled.checked : true,
+      web_search_enabled: setWebSearchEnabled ? setWebSearchEnabled.checked : true,
+      pc_control_enabled: setPcControlEnabled ? setPcControlEnabled.checked : true,
+      browser_agent_enabled: setBrowserAgentEnabled ? setBrowserAgentEnabled.checked : true,
+      browser_agent_mode: settings.browser_agent_mode || "dedicated",
+      browser_cdp_url: setBrowserCdpUrl ? setBrowserCdpUrl.value.trim() : "http://127.0.0.1:9222",
       bubble_enabled: setBubbleEnabled ? setBubbleEnabled.checked : false,
       auto_screen_watch: setAutoScreen ? setAutoScreen.checked : false,
       persona_prompt: setPersonaPrompt ? setPersonaPrompt.value.trim() : "",
@@ -1052,5 +1110,33 @@
     }
   }, 10000);
 
-  loadBackendState().then(initLive2D);
+  // Proactive SSE listener (timers & reminders spoken automatically by 딥식이)
+  function connectProactiveEvents() {
+    try {
+      const es = new EventSource("/api/events");
+      es.onmessage = async (msg) => {
+        try {
+          const ev = JSON.parse(msg.data);
+          if (ev.type === "reminder" && ev.text) {
+            if (animator) animator.setEmotion(ev.emotion || "excited", ev.action || "bounce", 7000);
+            showSubtitle(ev.text, 0, false);
+            showBubble(ev.text, "", 6000, false);
+            if (ev.audio_b64) {
+              await playAudioBase64(ev.audio_b64, ev.audio_mime || "audio/wav");
+            }
+            scheduleSubtitleHide(3500);
+          }
+        } catch (_) {}
+      };
+      es.onerror = () => {
+        try { es.close(); } catch (_) {}
+        setTimeout(connectProactiveEvents, 5000);
+      };
+    } catch (_) {}
+  }
+
+  loadBackendState().then(() => {
+    connectProactiveEvents();
+    return initLive2D();
+  });
 })();

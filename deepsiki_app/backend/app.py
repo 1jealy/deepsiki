@@ -32,6 +32,9 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import browser_agent
+import tools_agent
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 WORKSPACE_DIR = ROOT_DIR.parent
 STATIC_DIR = ROOT_DIR / "static"
@@ -98,6 +101,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "supertonic_speed": 1.08,
     "supertonic_steps": 5,
     "subtitle_enabled": True,
+    "web_search_enabled": True,
+    "pc_control_enabled": True,
+    "browser_agent_enabled": True,
+    "browser_agent_mode": "dedicated",  # "dedicated" | "cdp"
+    "browser_cdp_url": "http://127.0.0.1:9222",
     "bubble_enabled": False,
     "auto_screen_watch": False,
     "auto_screen_cooldown_sec": 75,
@@ -117,6 +125,8 @@ SYSTEM_RULES_TEMPLATE = """{persona_prompt}
   감정: happy 기쁨 / excited 신남 / shy 칭찬받거나 쑥스러움 / pout 투정·질투 / surprised 놀람 / sad 서운함·걱정 / curious 정말 궁금할 때만 / neutral 평소
   행동(없으면 생략): nod 끄덕 / tilt 갸웃 / bounce 들썩 / lean 다가감 / turnaway 고개 돌림 / point 가리킴
 - 물결표(~)나 늘여쓰기는 쓰지 않는다.
+- 사용자가 취향·이름·일정·습관 등 오래 기억할 개인 정보를 말하면 대사 맨 끝에 [MEM:기억할 한 줄]을 붙인다 (평범한 잡담엔 붙이지 않는다).
+- [실행한 PC 동작 결과]나 [실시간 웹 검색 결과]가 주어지면 그 내용을 바탕으로 자연스럽게 대답한다.
 
 # 대화 예시 (흐름만 참고하고 문장은 재사용하지 마라)
 User: 아 오늘 진짜 피곤해서 뻗을 것 같다.
@@ -230,6 +240,22 @@ def _add_memory(fact: str) -> None:
             "INSERT INTO memories (fact, created_at) VALUES (?, ?)", (clean, time.time())
         )
         conn.commit()
+
+
+def _add_memory_dedup(fact: str) -> bool:
+    clean = fact.strip()
+    if not clean or len(clean) < 2:
+        return False
+    with _db_lock, sqlite3.connect(DB_PATH) as conn:
+        existing = [r[0].strip().lower() for r in conn.execute("SELECT fact FROM memories").fetchall()]
+        if clean.lower() in existing:
+            return False
+        conn.execute(
+            "INSERT INTO memories (fact, created_at) VALUES (?, ?)", (clean, time.time())
+        )
+        conn.commit()
+    print(f"[deepsiki/memory] auto-saved: {clean}")
+    return True
 
 
 def _delete_memory(mem_id: int) -> None:
@@ -753,6 +779,72 @@ async def tts_preview(req: TtsPreviewRequest):
     }
 
 
+_proactive_clients: set[asyncio.Queue] = set()
+
+
+async def _broadcast_proactive(event: dict[str, Any]) -> None:
+    dead = []
+    for q in list(_proactive_clients):
+        try:
+            q.put_nowait(event)
+        except Exception:
+            dead.append(q)
+    for q in dead:
+        _proactive_clients.discard(q)
+
+
+def _schedule_timer(seconds: int, label: str) -> None:
+    async def _run_timer() -> None:
+        await asyncio.sleep(max(1, int(seconds)))
+        cfg = _load_settings()
+        text = f"주인님! 아까 맞춰둔 {label} 시간 다 됐어요, 잊지 말고 확인하세요!"
+        audio_b64, audio_mime = "", "audio/wav"
+        try:
+            audio_bytes, audio_mime = await _synthesize_audio(text, cfg, "excited")
+            if audio_bytes:
+                audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+        except Exception as exc:
+            print(f"[deepsiki/timer] TTS warning: {exc}")
+        _save_message("assistant", text, "excited")
+        await _broadcast_proactive(
+            {
+                "type": "reminder",
+                "text": text,
+                "emotion": "excited",
+                "action": "bounce",
+                "audio_b64": audio_b64,
+                "audio_mime": audio_mime,
+            }
+        )
+
+    asyncio.create_task(_run_timer())
+
+
+@app.get("/api/events")
+async def proactive_events():
+    """Server-Sent Events stream for proactive timers/reminders."""
+    q: asyncio.Queue = asyncio.Queue(maxsize=20)
+    _proactive_clients.add(q)
+
+    async def gen():
+        try:
+            yield ": connected\n\n"
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=25.0)
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            _proactive_clients.discard(q)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get("/api/settings")
 async def get_settings():
     return _load_settings()
@@ -1019,12 +1111,17 @@ def _format_ocr(
     return "\n".join(parts), near, used
 
 
+_last_ocr_lines: list[tuple[int, int, int, int, str]] = []
+
+
 def _screen_ocr_text(cursor: Optional[tuple[int, int]]) -> tuple[str, list[str], int]:
+    global _last_ocr_lines
     try:
         if not SCREEN_FULL_PATH.exists() or time.time() - SCREEN_FULL_PATH.stat().st_mtime > 20:
             return "", [], 0  # no fresh full-resolution capture for this request
         t = time.perf_counter()
         lines = _ocr_worker.recognize(SCREEN_FULL_PATH)
+        _last_ocr_lines = lines
         text, near, chars = _format_ocr(lines, cursor)
         print(f"[deepsiki] OCR {len(lines)} lines in {round((time.perf_counter() - t) * 1000)}ms")
         return text, near, chars
@@ -1110,12 +1207,100 @@ def _time_note(now: Optional[time.struct_time] = None) -> str:
     )
 
 
+_browser_agent = browser_agent.BrowserAgentManager(DATA_DIR / "browser_profile")
+
+
+@app.on_event("shutdown")
+async def _on_shutdown() -> None:
+    await _browser_agent.close()
+
+
+async def _call_llm_oneshot(
+    cfg: dict[str, Any], messages: list[dict[str, str]], max_tokens: int = 160
+) -> str:
+    if _is_local_llm(cfg):
+        base_url = str(cfg.get("local_llm_url") or "http://127.0.0.1:8080/v1").rstrip("/")
+        model_id = str(cfg.get("local_llm_model") or "gemma-4-E4B-it-Q4_K_M")
+        api_key = "local-no-key"
+    else:
+        base_url = str(cfg.get("api_llm_url") or "https://api.deepseek.com/v1").rstrip("/")
+        model_id = str(cfg.get("api_llm_model") or "deepseek-chat")
+        api_key = str(cfg.get("api_llm_key") or "")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    payload = {
+        "model": model_id,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0.2,
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=35)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(f"{base_url}/chat/completions", json=payload, headers=headers) as r:
+                if r.status != 200:
+                    return ""
+                data = await r.json()
+                return (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+    except Exception as exc:
+        print(f"[deepsiki/browser] LLM step error: {exc}")
+        return ""
+
+
+async def _run_agent_tools(
+    user_msg: str, cfg: dict[str, Any], has_fresh_ocr: bool
+) -> str:
+    """Run Browser Agent, deterministic PC/app/media/timer/OCR-click actions, and/or live web search."""
+    blocks: list[str] = []
+
+    # 1) Playwright Browser Agent (Dedicated Window or Existing Browser CDP)
+    if bool(cfg.get("browser_agent_enabled", True)) and browser_agent.is_browser_agent_request(user_msg):
+        mode = str(cfg.get("browser_agent_mode") or "dedicated").lower()
+        cdp_url = str(cfg.get("browser_cdp_url") or "http://127.0.0.1:9222").strip()
+        b_res = await _browser_agent.run_goal(
+            user_msg,
+            mode=mode,
+            cdp_url=cdp_url,
+            llm_call=lambda msgs: _call_llm_oneshot(cfg, msgs),
+            max_steps=5,
+        )
+        if b_res:
+            print(f"[deepsiki/browser] result: {b_res[:140]}")
+            blocks.append(f"[브라우저 에이전트 실행 결과]\n{b_res}")
+        return "\n".join(blocks)
+
+    # 2) Fast deterministic PC/media/app/timer/OCR-click actions
+    loop = asyncio.get_running_loop()
+    pc_result = await asyncio.to_thread(
+        tools_agent.detect_and_run_pc_action,
+        user_msg,
+        pc_control_enabled=bool(cfg.get("pc_control_enabled", True)),
+        ocr_lines=_last_ocr_lines if has_fresh_ocr else None,
+        schedule_timer_cb=lambda secs, lbl: loop.call_soon_threadsafe(_schedule_timer, secs, lbl),
+    )
+    if pc_result:
+        print(f"[deepsiki/tools] pc_action: {pc_result}")
+        blocks.append(f"[실행한 PC 동작 결과: {pc_result}]")
+
+    # 3) Free real-time web search (DuckDuckGo)
+    if bool(cfg.get("web_search_enabled", True)):
+        query = tools_agent.extract_web_search_query(user_msg)
+        if query:
+            web_block = await asyncio.to_thread(tools_agent.web_search_sync, query, 4)
+            if web_block:
+                blocks.append(web_block)
+
+    return "\n".join(blocks)
+
+
 def _build_llm_request(
     cfg: dict[str, Any],
     user_msg: str,
     image_b64: Optional[str] = None,
     screen_note: str = "",
     ocr_text: str = "",
+    tool_context: str = "",
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """Build an OpenAI-compatible chat request.
 
@@ -1135,7 +1320,8 @@ def _build_llm_request(
         mem_lines = "\n".join(f"- {m['fact']}" for m in memories)
         memory_block = f"[기억해둘 정보]\n{mem_lines}\n\n"
 
-    user_text = f"{_time_note()}\n{memory_block}{user_msg}"
+    tool_block = f"{tool_context}\n" if tool_context else ""
+    user_text = f"{_time_note()}\n{memory_block}{tool_block}{user_msg}"
     if not image_b64 and ocr_text:
         # Text-only screen look: OCR read enough, so the screenshot was skipped for speed.
         anchor = f"맨 앞 창: {screen_note}. " if screen_note else ""
@@ -1205,8 +1391,9 @@ async def chat(req: ChatRequest):
     cfg = _load_settings()
     t0 = time.perf_counter()
     screen_note, ocr_text, prompt_msg, image_b64 = await _screen_context(req, user_msg)
+    tool_context = await _run_agent_tools(user_msg, cfg, bool(req.screen_full))
     endpoint, headers, payload = _build_llm_request(
-        cfg, prompt_msg, image_b64, screen_note, ocr_text
+        cfg, prompt_msg, image_b64, screen_note, ocr_text, tool_context
     )
 
     try:
@@ -1227,6 +1414,9 @@ async def chat(req: ChatRequest):
     raw_reply = (
         data.get("choices", [{}])[0].get("message", {}).get("content") or ""
     )
+    raw_reply, mem_facts = tools_agent.extract_memory_tags(raw_reply)
+    for fact in mem_facts:
+        _add_memory_dedup(fact)
     reply_text, emotion, action = _parse_reply(raw_reply)
     if not reply_text:
         reply_text = "응? 방금 잠깐 딴생각했어, 다시 말해줄래?"
@@ -1347,8 +1537,9 @@ async def chat_stream(req: ChatRequest):
 
     cfg = _load_settings()
     screen_note, ocr_text, prompt_msg, image_b64 = await _screen_context(req, user_msg)
+    tool_context = await _run_agent_tools(user_msg, cfg, bool(req.screen_full))
     endpoint, headers, payload = _build_llm_request(
-        cfg, prompt_msg, image_b64, screen_note, ocr_text
+        cfg, prompt_msg, image_b64, screen_note, ocr_text, tool_context
     )
     payload["stream"] = True
     t0 = time.perf_counter()
@@ -1362,6 +1553,7 @@ async def chat_stream(req: ChatRequest):
         "emotion": "neutral",
         "action": "none",
         "texts": [],
+        "memories_added": [],
         "first_token_ms": None,
         "llm_ms": None,
         "first_audio_ms": None,
@@ -1383,7 +1575,11 @@ async def chat_stream(req: ChatRequest):
             nonlocal body
             parts, body = _pop_sentences(body, final)
             for part in parts:
-                clean, _, _ = _parse_reply(part)
+                part_no_mem, mem_facts = tools_agent.extract_memory_tags(part)
+                for fact in mem_facts:
+                    if _add_memory_dedup(fact):
+                        state["memories_added"].append(fact)
+                clean, _, _ = _parse_reply(part_no_mem)
                 if clean:
                     state["texts"].append(clean)
                     sentences.put_nowait(clean)
@@ -1486,6 +1682,7 @@ async def chat_stream(req: ChatRequest):
                 "text": full_text,
                 "emotion": state["emotion"],
                 "action": state["action"],
+                "memories_added": state["memories_added"],
                 "first_token_ms": state["first_token_ms"],
                 "first_audio_ms": state["first_audio_ms"],
                 "llm_ms": state["llm_ms"],

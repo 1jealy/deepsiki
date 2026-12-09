@@ -63,7 +63,7 @@ if (Test-Health "http://127.0.0.1:8080/health") {
         $VisionOnGpu = $true
         if (-not $VisionOnGpu) { $LlamaArgs += "--no-mmproj-offload" }
     }
-    $LlamaProc = Start-Process -FilePath $LlamaExe -ArgumentList $LlamaArgs -WorkingDirectory "$Root\tools\llama.cpp" -WindowStyle Minimized -PassThru
+    $LlamaProc = Start-Process -FilePath $LlamaExe -ArgumentList $LlamaArgs -WorkingDirectory "$Root\tools\llama.cpp" -WindowStyle Hidden -PassThru
 }
 
 # 2. Start Deepsiki Unified Backend if not already healthy
@@ -74,7 +74,7 @@ if (Test-Health "http://127.0.0.1:48920/health") {
     Write-Host "[2/3] 딥식이 백엔드 시작 -> http://127.0.0.1:48920" -ForegroundColor Green
     $AppProc = Start-Process -FilePath "$Root\voice_bridge\.venv\Scripts\python.exe" -ArgumentList @(
         "$Root\deepsiki_app\backend\app.py"
-    ) -WorkingDirectory "$Root\deepsiki_app\backend" -WindowStyle Minimized -PassThru
+    ) -WorkingDirectory "$Root\deepsiki_app\backend" -WindowStyle Hidden -PassThru
 }
 
 # Wait until BOTH local LLM and backend are genuinely ready

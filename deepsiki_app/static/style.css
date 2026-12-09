@@ -93,6 +93,35 @@ html, body {
   opacity: 0;
 }
 
+.subtitle-box.thinking {
+  background: rgba(15, 23, 42, 0.56);
+  border-color: rgba(125, 211, 252, 0.35);
+}
+
+.subtitle-box.thinking .subtitle-text {
+  color: #bae6fd;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.glass-dock.thinking {
+  opacity: 0.95;
+  border-color: rgba(56, 189, 248, 0.65);
+  box-shadow: 0 0 16px rgba(56, 189, 248, 0.32), 0 8px 28px rgba(2, 6, 23, 0.45);
+  animation: dockThinkingPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes dockThinkingPulse {
+  0%, 100% {
+    border-color: rgba(56, 189, 248, 0.35);
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.18), 0 8px 28px rgba(2, 6, 23, 0.4);
+  }
+  50% {
+    border-color: rgba(125, 211, 252, 0.85);
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.45), 0 8px 28px rgba(2, 6, 23, 0.48);
+  }
+}
+
 .subtitle-text {
   color: #ffffff;
   font-size: 14.5px;
@@ -358,7 +387,8 @@ html, body {
 }
 
 .seg-btn,
-.tts-seg-btn {
+.tts-seg-btn,
+.browser-seg-btn {
   border: none;
   background: transparent;
   color: #94a3b8;
@@ -369,7 +399,8 @@ html, body {
 }
 
 .seg-btn.active,
-.tts-seg-btn.active {
+.tts-seg-btn.active,
+.browser-seg-btn.active {
   background: rgba(56, 189, 248, 0.25);
   color: #e0f2fe;
 }
