@@ -1528,6 +1528,20 @@ async def _screen_context(
     return note, ocr_text, prompt_msg, image
 
 
+# Local Qwen4 (Heretic, IQ4) drifts into Chinese (and sometimes Japanese kana) mid-sentence,
+# worse at high temperature. Qwen's non-thinking sampling plus a grammar that cannot emit Han
+# characters or kana (Korean replies never need them) stops it at the source. Measured
+# 2026-12-10, 8 everyday prompts: Chinese in 3/8 replies -> 0/8. llama-server only.
+LOCAL_NO_HAN_GRAMMAR = (
+    r"root ::= [^\u3040-\u30FF\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF66-\uFF9F]*"
+)
+
+
+def _apply_local_sampling(payload: dict[str, Any]) -> None:
+    payload["temperature"] = min(float(payload.get("temperature") or 0.7), 0.7)
+    payload.update(top_p=0.8, top_k=20, min_p=0.0, grammar=LOCAL_NO_HAN_GRAMMAR)
+
+
 def _is_local_llm(cfg: dict[str, Any]) -> bool:
     return not (cfg.get("llm_mode") == "api" and cfg.get("api_llm_key"))
 
@@ -1649,7 +1663,9 @@ async def _call_llm_oneshot(
         "max_tokens": max_tokens,
         "temperature": 0.2,
     }
-    if not _is_local_llm(cfg):
+    if _is_local_llm(cfg):
+        payload["grammar"] = LOCAL_NO_HAN_GRAMMAR
+    else:
         _apply_api_reasoning(cfg, payload)
     try:
         timeout = aiohttp.ClientTimeout(total=35)
@@ -2150,6 +2166,7 @@ def _build_llm_request(
     }
     if _is_local_llm(cfg):
         payload["cache_prompt"] = True
+        _apply_local_sampling(payload)
     else:
         _apply_api_reasoning(cfg, payload)
     return f"{base_url}/chat/completions", headers, payload
@@ -2671,6 +2688,7 @@ agent_mode.init(
     execute_tool=_execute_llm_tool,
     time_note=_time_note,
     static_dir=STATIC_DIR,
+    screenshot=_browser_agent.screenshot_jpeg,
 )
 app.include_router(agent_mode.router)
 

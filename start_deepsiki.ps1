@@ -168,6 +168,34 @@ if (-not $ready) {
     Write-Host "경고: 백엔드 응답이 지연되고 있습니다. 오버레이가 자동 재연결을 시도합니다." -ForegroundColor Yellow
 }
 
+# 2.4. Cap llama-server's resident RAM. The model is mmapped, so its working set keeps growing
+# (21GB+) with clean model-file pages until the PC runs out of free RAM. A hard 12GB working-set
+# cap moves the excess to the standby list (still cached, counted as available) instead.
+# Measured 2026-12-10: free RAM 0.8GB -> 7.7GB, generation speed unchanged (~20 tok/s);
+# 10GB made prompt processing 10-15% slower. Applied after load so loading is not slowed.
+$LlamaWsCapGB = 12
+if ($UseLocalLlm -and $ready) {
+    try {
+        Add-Type -ErrorAction Stop @"
+using System; using System.Runtime.InteropServices;
+public static class DeepsikiWs {
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint a, bool i, int pid);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetProcessWorkingSetSizeEx(IntPtr h, UIntPtr mn, UIntPtr mx, uint f);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+}
+"@
+        foreach ($lp in @(Get-Process llama-server -ErrorAction SilentlyContinue)) {
+            $h = [DeepsikiWs]::OpenProcess(0x0500, $false, $lp.Id)  # SET_QUOTA | QUERY_INFORMATION
+            # flags 0x6 = QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE
+            $ok = [DeepsikiWs]::SetProcessWorkingSetSizeEx($h, [UIntPtr][UInt64]200MB, [UIntPtr]([UInt64]$LlamaWsCapGB * 1GB), 0x6)
+            [void][DeepsikiWs]::CloseHandle($h)
+            if ($ok) { Write-Host "로컬 LLM 상주 RAM 상한 ${LlamaWsCapGB}GB 적용" -ForegroundColor Green }
+        }
+    } catch {
+        Write-Host "RAM 상한 적용 실패 (계속 진행): $_" -ForegroundColor Yellow
+    }
+}
+
 # 2.5. Auto-launch Brave with CDP (9222) if no Brave is running yet, so Deepsiki can directly
 # control the user's own visible Brave window with full login & ad-blocking!
 $CdpReady = $false
