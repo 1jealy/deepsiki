@@ -1503,6 +1503,11 @@
       es.onmessage = async (msg) => {
         try {
           const ev = JSON.parse(msg.data);
+          if (ev.type === "stop") {
+            stopPlayback();
+            showSubtitle("");
+            return;
+          }
           if ((ev.type === "reminder" || ev.type === "monitor") && ev.text) {
             if (animator) animator.setEmotion(ev.emotion || "excited", ev.action || "bounce", 7000);
             showSubtitle(ev.text, 0, false);

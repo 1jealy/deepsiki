@@ -2619,6 +2619,45 @@ async def index():
     return FileResponse(STATIC_DIR / "index.html")
 
 
+# ---------------------------------------------------------------------------
+# Remote mic (/remote): a tiny page for an iPad (Parsec Slide Over) that talks to 딥식이.
+# The reply is played on the desktop overlay via SSE; the iPad only gets the text back,
+# so the voice is never heard twice.
+# ---------------------------------------------------------------------------
+class RemoteSayRequest(BaseModel):
+    text: str
+
+
+@app.get("/remote")
+async def remote_page():
+    return FileResponse(STATIC_DIR / "remote.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/remote/say")
+async def remote_say(req: RemoteSayRequest):
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Empty message")
+    res = await chat(ChatRequest(message=text))
+    await _broadcast_proactive(
+        {
+            "type": "monitor",
+            "text": res["text"],
+            "emotion": res["emotion"],
+            "action": res["action"],
+            "audio_b64": res["audio_b64"],
+            "audio_mime": res["audio_mime"],
+        }
+    )
+    return {"ok": True, "text": res["text"], "emotion": res["emotion"], "action": res["action"]}
+
+
+@app.post("/api/remote/stop")
+async def remote_stop():
+    await _broadcast_proactive({"type": "stop"})
+    return {"ok": True}
+
+
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 

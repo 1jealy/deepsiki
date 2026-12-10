@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="theme-color" content="#0b0d14" />
+<title>딥식이 리모컨</title>
+<style>
+  :root {
+    --bg: #0b0d14;
+    --glass: rgba(255, 255, 255, 0.07);
+    --glass-hi: rgba(255, 255, 255, 0.13);
+    --stroke: rgba(255, 255, 255, 0.14);
+    --text: #eef1f8;
+    --muted: rgba(238, 241, 248, 0.55);
+    --accent: #7aa8ff;
+    --rec: #ff5470;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", system-ui, sans-serif;
+    -webkit-user-select: none; user-select: none; overflow: hidden; }
+  body::before { content: ""; position: fixed; inset: -20%; z-index: -1;
+    background:
+      radial-gradient(40% 30% at 20% 10%, rgba(122, 168, 255, 0.28), transparent 70%),
+      radial-gradient(45% 35% at 90% 60%, rgba(186, 120, 255, 0.22), transparent 70%),
+      radial-gradient(40% 30% at 30% 95%, rgba(80, 220, 200, 0.16), transparent 70%);
+    filter: blur(10px); }
+  .app { height: 100%; max-width: 420px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px;
+    padding: calc(env(safe-area-inset-top) + 12px) 14px calc(env(safe-area-inset-bottom) + 12px); }
+  .glass { background: var(--glass); border: 1px solid var(--stroke); border-radius: 22px;
+    -webkit-backdrop-filter: blur(22px) saturate(160%); backdrop-filter: blur(22px) saturate(160%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 8px 30px rgba(0, 0, 0, 0.35); }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; }
+  header h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #4ade80; display: inline-block; margin-right: 6px;
+    box-shadow: 0 0 8px #4ade80; }
+  .dot.busy { background: #fbbf24; box-shadow: 0 0 8px #fbbf24; }
+  .dot.err { background: var(--rec); box-shadow: 0 0 8px var(--rec); }
+  #status { font-size: 12px; color: var(--muted); display: flex; align-items: center; }
+
+  .log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+    -webkit-overflow-scrolling: touch; -webkit-user-select: text; user-select: text; }
+  .log:empty::after { content: "마이크를 탭해서 딥식이에게 말 걸어보세요"; color: var(--muted); font-size: 13px;
+    margin: auto; text-align: center; }
+  .msg { max-width: 88%; padding: 8px 12px; border-radius: 16px; font-size: 14px; word-break: keep-all; overflow-wrap: anywhere; }
+  .msg.me { align-self: flex-end; background: rgba(122, 168, 255, 0.22); border: 1px solid rgba(122, 168, 255, 0.35);
+    border-bottom-right-radius: 6px; }
+  .msg.bot { align-self: flex-start; background: var(--glass-hi); border: 1px solid var(--stroke); border-bottom-left-radius: 6px; }
+  .msg.sys { align-self: center; font-size: 12px; color: var(--muted); background: none; padding: 2px; }
+  .msg .tag { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+
+  .controls { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px 12px 12px; }
+  .row { display: flex; align-items: center; justify-content: center; gap: 18px; width: 100%; }
+  #mic { width: 112px; height: 112px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, 0.25); cursor: pointer;
+    background: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.35), rgba(122, 168, 255, 0.35) 45%, rgba(60, 80, 160, 0.45));
+    box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.3), 0 10px 34px rgba(122, 168, 255, 0.35);
+    display: grid; place-items: center; color: #fff; position: relative; transition: transform 0.12s, background 0.2s, box-shadow 0.2s; }
+  #mic:active { transform: scale(0.95); }
+  #mic svg { width: 40px; height: 40px; }
+  #mic.rec { background: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.35), rgba(255, 84, 112, 0.55) 45%, rgba(170, 30, 60, 0.6));
+    box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.3), 0 10px 34px rgba(255, 84, 112, 0.45); }
+  #mic.rec::after { content: ""; position: absolute; inset: -8px; border-radius: 50%; border: 2px solid var(--rec);
+    opacity: 0.6; transform: scale(var(--lvl, 1)); transition: transform 0.08s; }
+  #mic.busy { opacity: 0.55; }
+  #stop { width: 56px; height: 56px; border-radius: 50%; border: 1px solid var(--stroke); color: var(--text);
+    background: var(--glass-hi); display: grid; place-items: center; cursor: pointer; font-size: 11px; gap: 0; }
+  #stop svg { width: 18px; height: 18px; }
+  #stop:active { transform: scale(0.93); background: rgba(255, 84, 112, 0.35); }
+  .side { display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
+  #hint { font-size: 12px; color: var(--muted); min-height: 1.4em; text-align: center; }
+
+  form { display: flex; gap: 8px; width: 100%; }
+  #text { flex: 1; min-width: 0; height: 42px; padding: 0 14px; border-radius: 21px; border: 1px solid var(--stroke);
+    background: rgba(0, 0, 0, 0.25); color: var(--text); font-size: 16px; outline: none; -webkit-user-select: text; user-select: text; }
+  #text:focus { border-color: rgba(122, 168, 255, 0.6); }
+  #send { width: 42px; height: 42px; flex: none; border-radius: 50%; border: none; background: var(--accent); color: #0b0d14;
+    display: grid; place-items: center; cursor: pointer; }
+  #send svg { width: 18px; height: 18px; }
+  #send:disabled { opacity: 0.4; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="glass">
+    <h1>딥식이 리모컨</h1>
+    <span id="status"><span class="dot" id="dot"></span><span id="statusText">대기</span></span>
+  </header>
+
+  <div class="log glass" id="log"></div>
+
+  <div class="controls glass">
+    <div class="row">
+      <div class="side" style="width:56px"></div>
+      <button id="mic" aria-label="녹음 시작/종료">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5"/>
+        </svg>
+      </button>
+      <div class="side">
+        <button id="stop" aria-label="말 끊기">
+          <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        </button>
+        말 끊기
+      </div>
+    </div>
+    <div id="hint">탭해서 말하고, 다시 탭하면 전송</div>
+    <form id="form" autocomplete="off">
+      <input id="text" type="text" placeholder="텍스트로 말 걸기" enterkeyhint="send" />
+      <button id="send" type="submit" aria-label="전송">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 12h14"/><path d="M13 6l6 6-6 6"/>
+        </svg>
+      </button>
+    </form>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const micBtn = $("mic"), stopBtn = $("stop"), logEl = $("log"), hintEl = $("hint");
+  const form = $("form"), input = $("text"), sendBtn = $("send");
+  const dot = $("dot"), statusText = $("statusText");
+  const TARGET_RATE = 16000;
+  const MAX_LOG = 30;
+  const MAX_REC_MS = 30000;
+
+  let busy = false;
+  let rec = null; // { ctx, stream, src, proc, chunks, rate, timer }
+
+  function setStatus(text, kind) {
+    statusText.textContent = text;
+    dot.className = "dot" + (kind ? " " + kind : "");
+  }
+
+  function addMsg(kind, text, tag) {
+    const el = document.createElement("div");
+    el.className = "msg " + kind;
+    if (tag) {
+      const t = document.createElement("span");
+      t.className = "tag";
+      t.textContent = tag;
+      el.appendChild(t);
+    }
+    el.appendChild(document.createTextNode(text));
+    logEl.appendChild(el);
+    while (logEl.children.length > MAX_LOG) logEl.removeChild(logEl.firstChild);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function setBusy(b) {
+    busy = b;
+    micBtn.classList.toggle("busy", b);
+    sendBtn.disabled = b;
+  }
+
+  // ---------------- Recording (iOS Safari: AudioContext must start inside the tap) -------------
+  async function startRec() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      addMsg("sys", "이 브라우저/주소에서는 마이크를 쓸 수 없어요 (HTTPS 또는 localhost 필요). 텍스트 입력을 써주세요.");
+      return;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AC();
+    try { await ctx.resume(); } catch (_) {}
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+    } catch (e) {
+      try { ctx.close(); } catch (_) {}
+      addMsg("sys", "마이크 권한이 거부됐어요: " + (e && e.message ? e.message : e));
+      setStatus("마이크 오류", "err");
+      return;
+    }
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    proc.onaudioprocess = (e) => {
+      const data = e.inputBuffer.getChannelData(0);
+      chunks.push(new Float32Array(data));
+      let peak = 0;
+      for (let i = 0; i < data.length; i += 16) { const v = Math.abs(data[i]); if (v > peak) peak = v; }
+      micBtn.style.setProperty("--lvl", (1 + Math.min(peak * 1.6, 0.35)).toFixed(3));
+    };
+    src.connect(proc);
+    proc.connect(ctx.destination); // ScriptProcessor only runs while connected
+    rec = { ctx, stream, src, proc, chunks, rate: ctx.sampleRate };
+    rec.timer = setTimeout(() => { if (rec) stopRec(); }, MAX_REC_MS);
+    micBtn.classList.add("rec");
+    hintEl.textContent = "듣는 중… 다시 탭하면 전송";
+    setStatus("녹음 중", "busy");
+  }
+
+  async function stopRec() {
+    const r = rec;
+    rec = null;
+    if (!r) return;
+    clearTimeout(r.timer);
+    micBtn.classList.remove("rec");
+    micBtn.style.removeProperty("--lvl");
+    try { r.proc.disconnect(); r.src.disconnect(); } catch (_) {}
+    r.stream.getTracks().forEach((t) => t.stop());
+    try { await r.ctx.close(); } catch (_) {}
+
+    const pcm = downsample(concat(r.chunks), r.rate, TARGET_RATE);
+    if (pcm.length < TARGET_RATE * 0.3) {
+      hintEl.textContent = "너무 짧아요. 다시 탭해서 말해주세요";
+      setStatus("대기");
+      return;
+    }
+    const wav = encodeWav(pcm, TARGET_RATE);
+    setBusy(true);
+    setStatus("인식 중", "busy");
+    hintEl.textContent = "음성 인식 중…";
+    let text = "";
+    try {
+      const fd = new FormData();
+      fd.append("file", wav, "remote.wav");
+      const res = await fetch("/api/stt", { method: "POST", body: fd });
+      if (!res.ok) throw new Error("STT HTTP " + res.status);
+      text = ((await res.json()).text || "").trim();
+    } catch (e) {
+      addMsg("sys", "음성 인식 실패: " + e.message);
+      setStatus("오류", "err");
+      hintEl.textContent = "탭해서 말하고, 다시 탭하면 전송";
+      setBusy(false);
+      return;
+    }
+    setBusy(false);
+    if (!text) {
+      hintEl.textContent = "잘 안 들렸어요. 다시 말해주세요";
+      setStatus("대기");
+      return;
+    }
+    await say(text);
+  }
+
+  function concat(chunks) {
+    let n = 0;
+    for (const c of chunks) n += c.length;
+    const out = new Float32Array(n);
+    let o = 0;
+    for (const c of chunks) { out.set(c, o); o += c.length; }
+    return out;
+  }
+
+  // Averaging decimator: good enough for speech and avoids most aliasing.
+  function downsample(buf, from, to) {
+    if (from === to) return buf;
+    const ratio = from / to;
+    const len = Math.floor(buf.length / ratio);
+    const out = new Float32Array(len);
+    let pos = 0;
+    for (let i = 0; i < len; i++) {
+      const end = Math.min(buf.length, Math.round((i + 1) * ratio));
+      let sum = 0, cnt = 0;
+      for (let j = Math.round(pos); j < end; j++) { sum += buf[j]; cnt++; }
+      out[i] = cnt ? sum / cnt : 0;
+      pos = (i + 1) * ratio;
+    }
+    return out;
+  }
+
+  function encodeWav(samples, rate) {
+    const buf = new ArrayBuffer(44 + samples.length * 2);
+    const v = new DataView(buf);
+    const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE");
+    w(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    w(36, "data"); v.setUint32(40, samples.length * 2, true);
+    let o = 44;
+    for (let i = 0; i < samples.length; i++, o += 2) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    return new Blob([buf], { type: "audio/wav" });
+  }
+
+  // ---------------- Talking to 딥식이 ----------------
+  async function say(text) {
+    addMsg("me", text);
+    setBusy(true);
+    setStatus("딥식이 생각 중", "busy");
+    hintEl.textContent = "딥식이가 대답을 준비하고 있어요…";
+    try {
+      const res = await fetch("/api/remote/say", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      if (!res.ok) {
+        let detail = "HTTP " + res.status;
+        try { detail = (await res.json()).detail || detail; } catch (_) {}
+        throw new Error(detail);
+      }
+      const data = await res.json();
+      addMsg("bot", data.text || "", "딥식이" + (data.emotion ? " · " + data.emotion : ""));
+      setStatus("대기");
+    } catch (e) {
+      addMsg("sys", "전송 실패: " + e.message);
+      setStatus("오류", "err");
+    } finally {
+      setBusy(false);
+      hintEl.textContent = "탭해서 말하고, 다시 탭하면 전송";
+    }
+  }
+
+  micBtn.addEventListener("click", () => {
+    if (rec) { stopRec(); return; }
+    if (busy) return;
+    startRec();
+  });
+
+  stopBtn.addEventListener("click", async () => {
+    try {
+      await fetch("/api/remote/stop", { method: "POST" });
+      addMsg("sys", "말 끊기 전송됨");
+    } catch (e) {
+      addMsg("sys", "말 끊기 실패: " + e.message);
+    }
+  });
+
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text || busy) return;
+    input.value = "";
+    input.blur();
+    say(text);
+  });
+})();
+</script>
+</body>
+</html>
