@@ -98,6 +98,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # prompt: low ~1.1s to first word vs ~1.6s at the default "high", answers just as good.
     "api_reasoning_effort": "low",
     "sovits_voice": "voice",  # tools/GPT-SoVITS/ref/<id>.wav, see /api/voices
+    "agent_reasoning_effort": "high",  # agent mode (/agent): off, low, high, max
     "api_llm_key": "",
     "temperature": 0.88,
     "max_tokens": 120,
@@ -2660,6 +2661,18 @@ async def remote_stop():
     await _broadcast_proactive({"type": "stop"})
     return {"ok": True}
 
+
+# Agent mode (/agent): text chat that thinks and calls tools on its own. See agent_mode.py.
+import agent_mode  # noqa: E402
+
+agent_mode.init(
+    load_settings=_load_settings,
+    is_local_llm=_is_local_llm,
+    execute_tool=_execute_llm_tool,
+    time_note=_time_note,
+    static_dir=STATIC_DIR,
+)
+app.include_router(agent_mode.router)
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

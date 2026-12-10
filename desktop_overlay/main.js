@@ -108,6 +108,10 @@ function buildTrayMenu() {
         applyIgnoreMouse(forceClickThrough);
       },
     },
+    {
+      label: "에이전트 모드 열기 (Ctrl+Shift+A)",
+      click: () => openAgentWindow(),
+    },
     { type: "separator" },
     {
       label: "새로고침",
@@ -120,6 +124,34 @@ function buildTrayMenu() {
       click: () => app.quit(),
     },
   ]);
+}
+
+// Agent mode: a normal window with the text chat that thinks and uses tools (/agent).
+let agentWindow = null;
+function openAgentWindow() {
+  if (agentWindow && !agentWindow.isDestroyed()) {
+    if (agentWindow.isMinimized()) agentWindow.restore();
+    agentWindow.show();
+    agentWindow.focus();
+    return;
+  }
+  agentWindow = new BrowserWindow({
+    width: 1100,
+    height: 820,
+    minWidth: 520,
+    minHeight: 420,
+    title: "딥식이 에이전트",
+    backgroundColor: "#0b1120",
+    autoHideMenuBar: true,
+    webPreferences: { contextIsolation: true, nodeIntegration: false },
+  });
+  agentWindow.loadURL(new URL("agent", APP_URL).toString()).catch(() => {});
+  // links in answers open in the user's browser, not inside this window
+  agentWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url)) require("electron").shell.openExternal(url);
+    return { action: "deny" };
+  });
+  agentWindow.on("closed", () => { agentWindow = null; });
 }
 
 function createOverlayWindow() {
@@ -311,6 +343,12 @@ app.whenReady().then(() => {
     if (!ok) console.warn("[overlay] Ctrl+Shift+Space is taken by another app");
   } catch (e) {
     console.warn("[overlay] push-to-talk shortcut failed:", e);
+  }
+
+  try {
+    globalShortcut.register("CommandOrControl+Shift+A", () => openAgentWindow());
+  } catch (e) {
+    console.warn("[overlay] agent shortcut failed:", e);
   }
 
   // Right Ctrl push-to-talk: hold to talk (release sends), or tap and talk (a pause sends).
