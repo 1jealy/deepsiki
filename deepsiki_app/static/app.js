@@ -19,6 +19,7 @@
   const settingsBtn = document.getElementById("settings-btn");
   const settingsPanel = document.getElementById("settings-panel");
   const settingsClose = document.getElementById("settings-close");
+  const stopBtn = document.getElementById("stop-btn");
 
   // App state
   let pixiApp = null;
@@ -54,6 +55,7 @@
   let screenArmed = false;
   let bubbleHideTimer = null;
   let subtitleHideTimer = null;
+  let activeReplyGen = -1; // speechGeneration of the reply in flight (for the stop button)
 
   // Lip-sync audio analyser
   let playbackAudioCtx = null;
@@ -112,7 +114,7 @@
       }
     }
 
-    const dockW = 316;
+    const dockW = 344;
     const dockLeft = Math.max(12, Math.min(w - dockW - 12, Math.round(cx - dockW / 2)));
     const dockTop = Math.max(60, Math.min(h - 56, Math.round(botY)));
     dockEl.style.right = "auto";
@@ -134,7 +136,7 @@
     bubbleEl.style.left = `${bubbleLeft}px`;
     bubbleEl.style.top = `${bubbleTop}px`;
 
-    const panelW = 296;
+    const panelW = 340;
     const panelLeft = Math.max(12, Math.min(w - panelW - 12, dockLeft));
     const panelBottom = Math.max(60, h - dockTop + 10);
     settingsPanel.style.left = `${panelLeft}px`;
@@ -367,6 +369,38 @@
       animator.setMouthLevel(0);
       animator.setState("idle");
     }
+    updateStopBtn();
+  }
+
+  // The dock's stop button shows while a reply is live (thinking or speaking).
+  function updateStopBtn() {
+    if (!stopBtn) return;
+    const live = isSpeaking || (isBusy && activeReplyGen === speechGeneration);
+    stopBtn.classList.toggle("hidden", !live);
+    dockEl.classList.toggle("speaking", isSpeaking);
+  }
+
+  // One-click interrupt: cut the audio, drop the rest of this reply.
+  function interruptReply() {
+    stopPlayback();
+    speakingCooldownUntil = 0;
+    dockEl.classList.remove("thinking");
+    clearTimeout(subtitleHideTimer);
+    subtitleBox.classList.add("hidden");
+    subtitleBox.classList.remove("thinking");
+    subtitleTextEl.classList.remove("thinking-dots");
+    bubbleTextEl.classList.remove("thinking-dots");
+    clearTimeout(bubbleHideTimer);
+    bubbleHideTimer = setTimeout(() => bubbleEl.classList.add("hidden"), 1200);
+    lastActivityAt = Date.now();
+    updateStopBtn();
+  }
+
+  if (stopBtn) {
+    stopBtn.addEventListener("click", () => {
+      interruptReply();
+      chatInput.focus();
+    });
   }
 
   async function playAudioBase64(b64, mime = "audio/mpeg") {
@@ -393,6 +427,7 @@
 
     isSpeaking = true;
     if (animator) animator.setState("speaking");
+    updateStopBtn();
 
     return new Promise((resolve) => {
       let finished = false;
@@ -408,6 +443,7 @@
           animator.setMouthLevel(0);
           animator.setState("idle");
         }
+        updateStopBtn();
         resolve();
       };
       audio.onended = done;
@@ -427,6 +463,8 @@
     if ((!clean && !proactive) || isBusy) return;
     isBusy = true;
     stopPlayback();
+    activeReplyGen = speechGeneration;
+    updateStopBtn();
     lastActivityAt = Date.now();
     if (!proactive) proactiveUnanswered = 0;
 
@@ -547,6 +585,7 @@
       isBusy = false;
       lastActivityAt = Date.now();
       dockEl.classList.remove("thinking");
+      updateStopBtn();
     }
   }
 
@@ -895,6 +934,9 @@
       span.textContent = m.fact;
       const del = document.createElement("button");
       del.textContent = "×";
+      del.type = "button";
+      del.title = "이 기억 지우기";
+      del.setAttribute("aria-label", `기억 지우기: ${m.fact}`);
       del.onclick = async () => {
         const r = await fetch(`/api/memory/${m.id}`, { method: "DELETE" });
         if (r.ok) renderMemories((await r.json()).memories);
@@ -949,8 +991,10 @@
     }
   });
 
+  let monitorFetchInFlight = false;
   async function refreshMonitorBox() {
-    if (!monitorLiveText) return;
+    if (!monitorLiveText || monitorFetchInFlight) return;
+    monitorFetchInFlight = true;
     try {
       const r = await fetch("/api/monitor/status");
       if (!r.ok) return;
@@ -958,10 +1002,14 @@
       const gpuPart = d.gpu ? `GPU ${d.gpu.temp_c}°C · VRAM ${d.gpu.vram_used_mb}/${d.gpu.vram_total_mb}MB` : "GPU 정보 없음";
       const ramPart = d.ram ? `RAM ${d.ram.ram_used_gb}/${d.ram.ram_total_gb}GB (${d.ram.ram_pct}%)` : "";
       const wCount = (d.watches?.processes?.length || 0) + (d.watches?.logs?.length || 0);
-      monitorLiveText.textContent = `${gpuPart} | ${ramPart}` + (wCount ? ` · 감시 ${wCount}건` : "");
+      monitorLiveText.textContent = [gpuPart, ramPart, wCount ? `감시 중 ${wCount}건` : ""]
+        .filter(Boolean)
+        .join("\n");
       if (btnMonitorStop) btnMonitorStop.classList.toggle("hidden", wCount === 0);
     } catch (_) {
       if (monitorLiveText) monitorLiveText.textContent = "모니터링 정보 조회 실패";
+    } finally {
+      monitorFetchInFlight = false;
     }
   }
 
@@ -976,12 +1024,93 @@
     });
   }
 
-  settingsBtn.addEventListener("click", () => {
-    settingsPanel.classList.toggle("hidden");
-    if (!settingsPanel.classList.contains("hidden")) refreshMonitorBox();
+  // --- Settings panel: open/close, live monitor polling, tabs, Esc ---
+  const MONITOR_POLL_MS = 4000;
+  let monitorPollTimer = null;
+
+  function isSettingsOpen() {
+    return !settingsPanel.classList.contains("hidden");
+  }
+
+  function startMonitorPolling() {
+    stopMonitorPolling();
+    refreshMonitorBox();
+    monitorPollTimer = setInterval(() => {
+      if (!isSettingsOpen()) {
+        stopMonitorPolling();
+        return;
+      }
+      if (!document.hidden) refreshMonitorBox();
+    }, MONITOR_POLL_MS);
+  }
+
+  function stopMonitorPolling() {
+    if (monitorPollTimer) clearInterval(monitorPollTimer);
+    monitorPollTimer = null;
+  }
+
+  function openSettings() {
+    settingsPanel.classList.remove("hidden");
+    settingsBtn.setAttribute("aria-expanded", "true");
     positionUiAroundAvatar();
+    startMonitorPolling();
+  }
+
+  function closeSettings() {
+    settingsPanel.classList.add("hidden");
+    settingsBtn.setAttribute("aria-expanded", "false");
+    stopMonitorPolling();
+  }
+
+  settingsBtn.addEventListener("click", () => {
+    if (isSettingsOpen()) closeSettings();
+    else openSettings();
   });
-  settingsClose.addEventListener("click", () => settingsPanel.classList.add("hidden"));
+  settingsClose.addEventListener("click", closeSettings);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.isComposing || !isSettingsOpen()) return;
+    e.preventDefault();
+    const hadFocusInside = settingsPanel.contains(document.activeElement);
+    closeSettings();
+    if (hadFocusInside) settingsBtn.focus();
+  });
+
+  const TAB_KEY = "deepsiki_settings_tab";
+  const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
+
+  function selectTab(name, focus = false) {
+    let found = false;
+    tabBtns.forEach((b) => {
+      const on = b.dataset.tab === name;
+      if (on) found = true;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+      b.tabIndex = on ? 0 : -1;
+      const pane = document.getElementById(b.getAttribute("aria-controls"));
+      if (pane) pane.classList.toggle("hidden", !on);
+      if (on && focus) b.focus();
+    });
+    if (!found && tabBtns.length) return selectTab(tabBtns[0].dataset.tab, focus);
+    const body = settingsPanel.querySelector(".panel-body");
+    if (body) body.scrollTop = 0;
+    try { localStorage.setItem(TAB_KEY, name); } catch (_) {}
+  }
+
+  tabBtns.forEach((btn, i) => {
+    btn.addEventListener("click", () => selectTab(btn.dataset.tab));
+    btn.addEventListener("keydown", (e) => {
+      let next = -1;
+      if (e.key === "ArrowRight") next = (i + 1) % tabBtns.length;
+      else if (e.key === "ArrowLeft") next = (i - 1 + tabBtns.length) % tabBtns.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = tabBtns.length - 1;
+      if (next < 0) return;
+      e.preventDefault();
+      selectTab(tabBtns[next].dataset.tab, true);
+    });
+  });
+  try { selectTab(localStorage.getItem(TAB_KEY) || "voice"); } catch (_) { selectTab("voice"); }
 
   segBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1193,7 +1322,7 @@
     if (r.ok) {
       settings = await r.json();
       syncSettingsUI();
-      settingsPanel.classList.add("hidden");
+      closeSettings();
       if (animator) animator.setEmotion("happy", "nod", 2500);
       showBubble("설정 저장했어!", "", 2200);
     }
