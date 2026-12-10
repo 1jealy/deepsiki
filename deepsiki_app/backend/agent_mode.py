@@ -137,14 +137,27 @@ def _search_sync(query: str, news: bool) -> str:
         from ddgs import DDGS
     except ImportError:
         return "검색 모듈(ddgs)이 없습니다."
-    try:
-        with DDGS() as d:
-            if news:
-                rows = list(d.news(query, region="kr-kr", max_results=8))
-            else:
-                rows = list(d.text(query, region="kr-kr", max_results=8))
-    except Exception as exc:
-        return f"'{query}' 검색 실패: {exc}"
+    rows: list[dict[str, Any]] = []
+    error = ""
+    # "auto" picks a different engine each call; one of them returns relative "/go/v1/..."
+    # redirects that cannot be opened, so drop rows without a real link and try again once
+    for _ in range(2):
+        try:
+            with DDGS() as d:
+                if news:
+                    got = list(d.news(query, region="kr-kr", max_results=8))
+                else:
+                    got = list(d.text(query, region="kr-kr", max_results=8))
+        except Exception as exc:
+            error = str(exc)
+            continue
+        got = [r for r in got if str(r.get("href") or r.get("url") or "").startswith("http")]
+        if len(got) > len(rows):
+            rows = got
+        if len(rows) >= 4:
+            break
+    if not rows and error:
+        return f"'{query}' 검색 실패: {error}"
     if not rows:
         return f"'{query}' 검색 결과가 없습니다. 검색어를 바꿔 보세요."
     lines = []
@@ -201,7 +214,13 @@ async def _fetch_url(url: str) -> str:
                 ctype = r.headers.get("Content-Type", "")
                 if "html" not in ctype and "text" not in ctype:
                     return f"HTML 페이지가 아닙니다 ({ctype or '알 수 없는 형식'})."
-                raw = await r.content.read(3_000_000)
+                # content.read(n) returns whatever has arrived (often one chunk): read to the end
+                buf = bytearray()
+                async for chunk in r.content.iter_chunked(65536):
+                    buf += chunk
+                    if len(buf) >= 3_000_000:
+                        break
+                raw = bytes(buf)
                 text = raw.decode(r.charset or "utf-8", "replace")
                 final_url = str(r.url)
     except Exception as exc:
