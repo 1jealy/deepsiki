@@ -269,6 +269,9 @@ class BrowserAgentManager:
         self._page: Any = None
         self._proc: Optional[subprocess.Popen] = None
         self._dedicated_port = 9223
+        # DevTools-style logs per page (agent mode's devtools tools), filled by listeners
+        self._devlogs: dict[int, dict[str, Any]] = {}
+        self._watched_context: Any = None
 
     async def close(self) -> None:
         try:
@@ -406,6 +409,175 @@ class BrowserAgentManager:
             pass
         return self._page
 
+    # ------------------------------------------------------------------
+    # DevTools (read-only): console, network and DOM of the page the agent works on
+    # ------------------------------------------------------------------
+    def _watch_page(self, page) -> dict[str, Any]:
+        key = id(page)
+        log = self._devlogs.get(key)
+        if log is not None:
+            return log
+        from collections import deque
+
+        log = {"console": deque(maxlen=300), "network": deque(maxlen=400), "doc_headers": {}, "since": time.time()}
+        self._devlogs[key] = log
+
+        def on_console(msg):
+            try:
+                loc = msg.location or {}
+                where = f" ({loc.get('url', '')[-60:]}:{loc.get('lineNumber', '')})" if loc.get("url") else ""
+                log["console"].append((time.time(), msg.type, (msg.text or "")[:500] + where))
+            except Exception:
+                pass
+
+        def on_pageerror(err):
+            log["console"].append((time.time(), "exception", str(err)[:600]))
+
+        def on_response(resp):
+            try:
+                req = resp.request
+                log["network"].append(
+                    (time.time(), req.method, resp.status, req.resource_type, resp.url[:200], "")
+                )
+                if req.resource_type == "document" and req.frame == page.main_frame:
+                    log["doc_headers"] = {"url": resp.url, "status": resp.status, "headers": dict(resp.headers)}
+            except Exception:
+                pass
+
+        def on_failed(req):
+            try:
+                log["network"].append(
+                    (time.time(), req.method, 0, req.resource_type, req.url[:200], req.failure or "failed")
+                )
+            except Exception:
+                pass
+
+        def on_close(_p=None):
+            self._devlogs.pop(key, None)
+
+        page.on("console", on_console)
+        page.on("pageerror", on_pageerror)
+        page.on("response", on_response)
+        page.on("requestfailed", on_failed)
+        page.on("close", on_close)
+        return log
+
+    def _watch_context(self) -> None:
+        ctx = self._context
+        if ctx is None:
+            return
+        for p in ctx.pages:
+            self._watch_page(p)
+        if self._watched_context is not ctx:
+            self._watched_context = ctx
+            ctx.on("page", self._watch_page)
+
+    async def devtools(self, kind: str, arg: str, *, mode: str, cdp_url: str) -> str:
+        """Read-only DevTools for the agent: kind is console, network or dom."""
+        async with self._lock:
+            try:
+                page = await self._ensure_page(mode, cdp_url)
+            except Exception as exc:
+                return f"브라우저에 연결하지 못했습니다: {exc}"
+            page = await self._front_page(page)
+            self._watch_context()
+            log = self._watch_page(page)
+            a = (arg or "").strip()
+            reloaded = False
+            if kind in ("console", "network") and re.search(r"새로\s*고침|reload|refresh", a, re.I):
+                # load-time errors and requests happen before anyone listens: reload once
+                for k in ("console", "network"):
+                    log[k].clear()
+                try:
+                    await page.reload(wait_until="load", timeout=20000)
+                except Exception:
+                    pass
+                await asyncio.sleep(1.5)
+                reloaded = True
+                a = re.sub(r"새로\s*고침|reload|refresh", "", a, flags=re.I).strip()
+            try:
+                title = (await page.title())[:80]
+            except Exception:
+                title = ""
+            url = page.url or ""
+            head = f"[{title or url[:80]}] {url if len(url) <= 160 else url[:160] + '…'}\n"
+            since = time.strftime("%H:%M:%S", time.localtime(log["since"]))
+            note = "페이지를 새로고침하고 기록함" if reloaded else f"{since}부터 기록됨 (로드 시점 오류까지 보려면 '새로고침'을 붙여 다시 요청)"
+
+            if kind == "console":
+                rows = list(log["console"])
+                if a in ("error", "errors", "오류", "에러"):
+                    rows = [r for r in rows if r[1] in ("error", "exception", "warning")]
+                errs = sum(1 for r in rows if r[1] in ("error", "exception"))
+                warns = sum(1 for r in rows if r[1] == "warning")
+                lines = [f"{time.strftime('%H:%M:%S', time.localtime(t))} {typ}: {txt}" for t, typ, txt in rows[-60:]]
+                body = "\n".join(lines) or "(콘솔 메시지 없음)"
+                return f"{head}콘솔: 오류 {errs}, 경고 {warns}, 전체 {len(rows)}개 ({note})\n{body}"[:6000]
+
+            if kind == "network":
+                rows = list(log["network"])
+                if a in ("headers", "헤더", "보안", "security"):
+                    doc = log.get("doc_headers") or {}
+                    if not doc:
+                        return f"{head}문서 응답 헤더가 아직 없습니다. '헤더 새로고침'으로 다시 요청하세요."
+                    hd = doc["headers"]
+                    sec = ["content-security-policy", "strict-transport-security", "x-frame-options",
+                           "x-content-type-options", "referrer-policy", "permissions-policy",
+                           "cross-origin-opener-policy", "set-cookie", "server", "cache-control"]
+                    lines = [f"{k}: {hd[k][:300]}" if k in hd else f"{k}: (없음)" for k in sec]
+                    others = [f"{k}: {v[:120]}" for k, v in hd.items() if k not in sec][:25]
+                    return (f"{head}문서 응답 {doc['status']} {doc['url']}\n[보안 관련 헤더]\n" + "\n".join(lines)
+                            + "\n[기타 헤더]\n" + "\n".join(others))[:6000]
+                if a:
+                    rows = [r for r in rows if a.lower() in r[4].lower() or a.lower() == r[3]]
+                bad = [r for r in rows if r[2] == 0 or r[2] >= 400]
+                by_type: dict[str, int] = {}
+                for r in rows:
+                    by_type[r[3]] = by_type.get(r[3], 0) + 1
+                fmt = lambda r: f"{r[1]} {r[2] or 'FAIL'} {r[3]} {r[4]}" + (f" ({r[5]})" if r[5] else "")
+                out = [f"{head}네트워크: 요청 {len(rows)}개, 실패·오류 {len(bad)}개 ({note})",
+                       "종류별: " + ", ".join(f"{k} {v}" for k, v in sorted(by_type.items(), key=lambda x: -x[1]))]
+                if bad:
+                    out += ["[실패·오류 요청]"] + [fmt(r) for r in bad[-30:]]
+                out += ["[최근 요청]"] + [fmt(r) for r in rows[-30:]]
+                return "\n".join(out)[:6000]
+
+            if kind == "dom":
+                sel = a or "html"
+                try:
+                    info = await page.evaluate(
+                        """(sel) => {
+                          const all = document.querySelectorAll(sel);
+                          const pick = [...all].slice(0, 5).map(e => {
+                            const h = e.outerHTML;
+                            return h.length > 900 ? h.slice(0, 900) + ' …(' + h.length + '자)' : h;
+                          });
+                          return {count: all.length, items: pick,
+                            summary: sel === 'html' ? {
+                              title: document.title, lang: document.documentElement.lang,
+                              headings: [...document.querySelectorAll('h1,h2,h3')].slice(0, 15).map(h => h.tagName + ' ' + h.innerText.trim().slice(0, 80)),
+                              forms: [...document.forms].map(f => (f.method || 'get') + ' ' + (f.action || '') + ' [' + [...f.elements].map(x => x.name || x.type).filter(Boolean).slice(0, 10).join(', ') + ']').slice(0, 10),
+                              scripts: [...document.scripts].map(s => s.src || '(inline ' + s.text.length + '자)').slice(0, 25),
+                              iframes: [...document.querySelectorAll('iframe')].map(f => f.src).slice(0, 10),
+                              links: document.links.length, images: document.images.length,
+                              elements: document.getElementsByTagName('*').length
+                            } : null};
+                        }""",
+                        sel,
+                    )
+                except Exception as exc:
+                    return f"{head}선택자 '{sel}'를 실행하지 못했습니다: {exc}"
+                if info.get("summary"):
+                    sm = info["summary"]
+                    parts = [f"{head}페이지 구조: 요소 {sm['elements']}개, 링크 {sm['links']}, 이미지 {sm['images']}, lang={sm['lang'] or '-'}",
+                             "[제목들]", *sm["headings"], "[폼]", *(sm["forms"] or ["(없음)"]),
+                             "[스크립트]", *sm["scripts"], "[iframe]", *(sm["iframes"] or ["(없음)"])]
+                    return "\n".join(parts)[:6000]
+                if not info["count"]:
+                    return f"{head}'{sel}'에 맞는 요소가 없습니다."
+                return (f"{head}'{sel}' 요소 {info['count']}개 (앞의 {len(info['items'])}개):\n" + "\n---\n".join(info["items"]))[:6000]
+            return f"알 수 없는 개발자 도구: {kind}"
+
     async def screenshot_jpeg(self) -> Optional[dict[str, Any]]:
         """The page the agent is working on, as a small JPEG (agent mode's live view).
 
@@ -508,6 +680,7 @@ class BrowserAgentManager:
                 page = await self._ensure_page(mode, cdp_url)
                 page = await self._front_page(page)
                 await self._bring_visible(page)
+                self._watch_context()  # devtools logs from here on
             except Exception as exc:
                 return str(exc)
 

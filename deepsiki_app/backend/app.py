@@ -1790,6 +1790,21 @@ async def _execute_llm_tool(
         except asyncio.TimeoutError:
             return "브라우저 작업 시간이 초과되었습니다."
 
+    if n in ("devtools_console", "devtools_network", "devtools_dom"):
+        # read-only DevTools on the page the browser agent works on (agent mode)
+        if not bool(cfg.get("browser_agent_enabled", True)):
+            return "브라우저 에이전트 설정이 꺼져 있습니다."
+        mode = str(cfg.get("browser_agent_mode") or "dedicated").lower()
+        cdp_url = str(cfg.get("browser_cdp_url") or "http://127.0.0.1:9222").strip()
+        if mode != "cdp" and await _ensure_user_brave():
+            mode, cdp_url = "cdp", USER_BRAVE_CDP
+        try:
+            return await asyncio.wait_for(
+                _browser_agent.devtools(n.split("_", 1)[1], a, mode=mode, cdp_url=cdp_url), timeout=40.0
+            )
+        except asyncio.TimeoutError:
+            return "개발자 도구 조회 시간이 초과되었습니다."
+
     if n == "timer":
         parts = [p.strip() for p in a.split("|", 1)]
         try:

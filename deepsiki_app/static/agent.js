@@ -7,6 +7,7 @@
     browser_goal: "브라우저 조작", youtube_play: "유튜브", launch_app: "앱 실행",
     sys_status: "PC 상태", git_status: "Git 상태", clipboard_read: "클립보드",
     media: "미디어", timer: "타이머", terminal_watch: "터미널 감시",
+    devtools_console: "콘솔", devtools_network: "네트워크", devtools_dom: "요소",
   };
 
   const $ = (id) => document.getElementById(id);
