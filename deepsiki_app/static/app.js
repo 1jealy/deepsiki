@@ -145,21 +145,46 @@
 
   async function initLive2D() {
     window.PIXI = PIXI;
+    // High-quality texture sampling defaults (must be set before textures are created)
+    try {
+      PIXI.settings.MIPMAP_TEXTURES = PIXI.MIPMAP_MODES.ON;
+      PIXI.settings.ANISOTROPIC_LEVEL = 16;
+      PIXI.settings.SCALE_MODE = PIXI.SCALE_MODES.LINEAR;
+      PIXI.settings.ROUND_PIXELS = false;
+    } catch (e) {
+      console.warn("[live2d] PIXI quality settings failed", e);
+    }
     pixiApp = new PIXI.Application({
       view: canvas,
       transparent: true,
       backgroundAlpha: 0,
       autoStart: true,
       resizeTo: window,
-      resolution: Math.min(window.devicePixelRatio || 1, 2),
+      resolution: Math.max(window.devicePixelRatio || 1, 2),
       autoDensity: true,
       antialias: true,
+      powerPreference: "high-performance",
     });
     pixiApp.ticker.maxFPS = settings.fps_limit || 30;
 
     const model = await PIXI.live2d.Live2DModel.from(MODEL_URL, {
       autoInteract: false,
     });
+
+    // Upgrade model textures: mipmaps + 16x anisotropic + linear filtering
+    const modelTextures = model.internalModel?.textures || [];
+    for (const tex of modelTextures) {
+      try {
+        const bt = tex && tex.baseTexture;
+        if (!bt) continue;
+        bt.mipmap = PIXI.MIPMAP_MODES.ON;
+        bt.anisotropicLevel = 16;
+        bt.scaleMode = PIXI.SCALE_MODES.LINEAR;
+        bt.update();
+      } catch (e) {
+        console.warn("[live2d] texture quality upgrade failed", e);
+      }
+    }
 
     // CRITICAL: configure multi-texture clipping BEFORE adding to stage (49 masks -> 3 textures)
     if (typeof window.configureMultiTextureClipping === "function") {
@@ -251,11 +276,27 @@
         // Gentle head-pat / tap reaction!
         const b = live2dModel.getBounds();
         const relY = (e.clientY - b.y) / Math.max(1, b.height);
+        const relX = (e.clientX - (b.x + b.width / 2)) / Math.max(1, b.width / 2);
         if (relY < 0.36) {
           animator.triggerPet();
           showBubble("헤헤, 머리 쓰다듬는 거 좋아.", "", 2600);
+        } else if (relY < 0.56) {
+          // Cheek / face poke: she puffs her cheeks and turns away from the poking side
+          const mood = typeof animator.triggerPoke === "function"
+            ? animator.triggerPoke(relX >= 0 ? 1 : -1)
+            : "shy";
+          const lines = mood === "pout"
+            ? ["읏, 볼 찌르지 마세요.", "흥, 그러다 볼 터져요."]
+            : ["앗, 갑자기 찌르면 놀라잖아요.", "으, 간지러워요."];
+          showBubble(lines[Math.floor(Math.random() * lines.length)], "", 2400);
         } else {
-          animator.setEmotion("curious", "tilt", 3200);
+          const reactions = [
+            ["curious", "tilt"],
+            ["happy", "wave"],
+            ["shy", "chest"],
+          ];
+          const [emo, act] = reactions[Math.floor(Math.random() * reactions.length)];
+          animator.setEmotion(emo, act, 3200);
         }
       } else {
         saveTransform();
@@ -699,8 +740,10 @@
       const transcript = (data.text || "").trim();
       if (transcript.length >= 2) {
         await sendMessage(transcript, true);
-      } else if (animator && !isBusy) {
-        animator.setState("idle");
+      } else {
+        console.info("[deepsiki] STT empty/filtered");
+        if (!isBusy && !isSpeaking) showSubtitle("");
+        if (animator && !isBusy) animator.setState("idle");
       }
     } catch (err) {
       console.warn("STT transient error (mic stays active):", err);
@@ -919,6 +962,9 @@
     if (setProactive) setProactive.checked = settings.proactive_enabled !== false;
     if (setProactiveMin) setProactiveMin.value = String(settings.proactive_idle_min ?? 10);
     if (setPttOnly) setPttOnly.checked = Boolean(settings.ptt_only);
+    micBtn.title = settings.ptt_only
+      ? "눌러서 말하기 (클릭 · 오른쪽 Ctrl · Ctrl+Shift+Space)"
+      : "음성 대화 켜기/끄기 (자동 음성 감지)";
     if (setPersonaPrompt) setPersonaPrompt.value = settings.persona_prompt || "";
     setTtsVol.value = String(settings.tts_volume ?? 0.9);
     volVal.textContent = `${Math.round(Number(setTtsVol.value) * 100)}%`;
@@ -963,6 +1009,11 @@
   }
 
   micBtn.addEventListener("click", () => {
+    // ptt_only ignores ambient speech, so a click must arm one push-to-talk utterance.
+    if (settings.ptt_only) {
+      pushToTalk({ hold: false });
+      return;
+    }
     if (micActive) stopMic();
     else startMic();
   });

@@ -136,7 +136,7 @@ SYSTEM_RULES_TEMPLATE = """{persona_prompt}
 # 출력 형식 (앱 연동용, 필수)
 - 맨 앞에 [감정:행동] 태그 하나를 붙이고 바로 대사를 이어간다. 태그는 화면 속 표정과 몸짓으로 바뀌고 소리 내어 읽히지 않는다.
   감정: happy 기쁨 / excited 신남 / shy 칭찬받거나 쑥스러움 / pout 투정·질투 / surprised 놀람 / sad 서운함·걱정 / curious 정말 궁금할 때만 / neutral 평소
-  행동(없으면 생략): nod 끄덕 / tilt 갸웃 / bounce 들썩 / lean 다가감 / turnaway 고개 돌림 / point 가리킴
+  행동(없으면 생략): nod 끄덕 / tilt 갸웃 / bounce 들썩 / lean 다가감 / turnaway 고개 돌림 / point 가리킴 / wave 손 흔듦 / shake 도리도리 / chest 가슴에 손 / stretch 기지개 / giggle 키득
 - 물결표(~)나 늘여쓰기는 쓰지 않는다.
 - 너는 이 PC의 llama-server(라마 서버)에서 돌아간다. 메모리를 많이 쓰는 라마 서버는 바로 너 자신이다.
 - 바로 앞 대답에서 한 말이나 수치를 다시 말하지 않는다. 같은 얘기가 이어지면 새로운 반응을 한다.
@@ -172,7 +172,10 @@ User: 카톡으로 친구한테 늦는다고 보내줘.
 Assistant: [sad:tilt] 카톡은 제가 못 보내요. 대신 보낼 문장은 바로 써 드릴 수 있어요."""
 
 VALID_EMOTIONS = {"neutral", "happy", "shy", "excited", "surprised", "sad", "pout", "angry", "curious"}
-VALID_ACTIONS = {"none", "nod", "tilt", "bounce", "lean", "turnaway", "point"}
+VALID_ACTIONS = {
+    "none", "nod", "tilt", "bounce", "lean", "turnaway", "point",
+    "wave", "shake", "chest", "stretch", "giggle",
+}
 
 # ---------------------------------------------------------------------------
 # SQLite Memory & History
