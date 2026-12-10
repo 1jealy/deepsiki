@@ -14,12 +14,13 @@ import asyncio
 import base64
 import html
 import json
+import uuid
 import re
 import time
 from typing import Any, Awaitable, Callable, Optional
 
 import aiohttp
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -39,6 +40,7 @@ def init(
     time_note: Callable[[], str],
     static_dir: Any,
     screenshot: Optional[Callable[[], Awaitable[Optional[dict[str, Any]]]]] = None,
+    data_dir: Any = None,
 ) -> None:
     _deps.update(
         load_settings=load_settings,
@@ -47,6 +49,7 @@ def init(
         time_note=time_note,
         static_dir=static_dir,
         screenshot=screenshot,
+        data_dir=data_dir,
     )
 
 
@@ -280,6 +283,7 @@ class AgentMessage(BaseModel):
 class AgentChatRequest(BaseModel):
     messages: list[AgentMessage]
     effort: Optional[str] = None
+    chat_id: Optional[str] = None  # the stored conversation the finished answer is saved into
 
 
 _ANSWER_RESERVE = 6000  # tokens kept free for the final answer (local model)
@@ -326,6 +330,12 @@ def _fit_context(messages: list[dict[str, Any]], budget_tokens: int, tok_per_cha
 _TOOLS_TOKENS = 1500
 
 
+def _now_note() -> str:
+    t = time.localtime()
+    days = "월화수목금토일"
+    return f"[지금: {t.tm_year}년 {t.tm_mon}월 {t.tm_mday}일 {days[t.tm_wday]}요일 {t.tm_hour}시 {t.tm_min}분]"
+
+
 def _sse(obj: dict[str, Any]) -> str:
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
@@ -338,11 +348,17 @@ async def _agent_stream(req: AgentChatRequest):
         effort = "high"
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": f"{SYSTEM_PROMPT}\n\n[{_deps['time_note']()}]"}
+        # the system prompt stays byte-identical so llama-server reuses its cached prefix
+        # (system + tools, ~1,800 tokens: 24s -> 0.6s); the clock goes on the newest message
+        {"role": "system", "content": SYSTEM_PROMPT}
     ]
     for m in req.messages[-40:]:
         if m.role in ("user", "assistant") and m.content.strip():
             messages.append({"role": m.role, "content": m.content})
+    for m in reversed(messages):
+        if m["role"] == "user":
+            m["content"] = f"{m['content']}\n\n{_now_note()}"
+            break
 
     # The local llama-server (32k context) gets somewhat shorter tool results than the API.
     result_cap = 6000 if local else 8000
@@ -524,15 +540,267 @@ async def _agent_stream(req: AgentChatRequest):
     yield _sse({"type": "done", "seconds": round(time.perf_counter() - t0, 1), "steps": MAX_STEPS})
 
 
+# ---------------------------------------------------------------------------
+# Answers run as server-side jobs, not inside the request that shows them. A phone that
+# locks its screen, a browser sent to the background or a network blip used to cancel the
+# answer with the connection; now the job keeps going, the page reconnects and picks up at
+# the last event it saw (GET /api/agent/jobs/{id}?from=n), and the finished answer is saved
+# into the conversation even if no page is watching.
+# ---------------------------------------------------------------------------
+_JOB_KEEP = 15 * 60  # seconds a finished job stays readable
+
+
+class _Job:
+    def __init__(self, chat_id: Optional[str]) -> None:
+        self.id = uuid.uuid4().hex[:16]
+        self.chat_id = chat_id
+        self.events: list[str] = []
+        self.times: list[float] = []
+        self.done = False
+        self.finished_at = 0.0
+        self.cond = asyncio.Condition()
+        self.task: Optional[asyncio.Task] = None
+        self._last_screen = -1
+
+    async def add(self, raw: str) -> None:
+        if '"type": "screen"' in raw[:40]:
+            # only the newest screenshot is worth keeping in memory
+            if self._last_screen >= 0:
+                self.events[self._last_screen] = _sse({"type": "noop"})
+            self._last_screen = len(self.events)
+        self.events.append(raw)
+        self.times.append(time.time())
+        async with self.cond:
+            self.cond.notify_all()
+
+
+_jobs: dict[str, _Job] = {}
+
+
+def _reply_from_events(job: _Job) -> dict[str, Any]:
+    """The same reply object agent.js builds from the stream, for saving server-side."""
+    reply: dict[str, Any] = {"role": "assistant", "content": "", "steps": [], "job": job.id}
+    think: Optional[dict[str, Any]] = None
+    think_t0 = 0.0
+    tools: dict[str, dict[str, Any]] = {}
+    speeds: list[float] = []
+    for raw, at in zip(job.events, job.times):
+        try:
+            ev = json.loads(raw[5:])
+        except ValueError:
+            continue
+        t = ev.get("type")
+        if t == "thinking":
+            if think is None:
+                think, think_t0 = {"type": "thinking", "text": ""}, at
+                reply["steps"].append(think)
+            think["text"] += ev.get("text", "")
+        elif t in ("content", "tool_call"):
+            if think is not None:
+                think["seconds"] = f"{at - think_t0:.1f}"
+                think = None
+            if t == "content":
+                reply["content"] += ev.get("text", "")
+            else:
+                step = {"type": "tool", "name": ev.get("name"), "args": ev.get("args"), "result": ""}
+                reply["steps"].append(step)
+                tools[ev.get("id")] = step
+                if reply["content"].strip():
+                    reply["content"] += "\n\n"
+        elif t == "tool_result" and ev.get("id") in tools:
+            tools[ev["id"]]["result"] = ev.get("text", "")
+        elif t == "speed" and ev.get("final"):
+            speeds.append(ev.get("tps") or 0)
+        elif t == "error":
+            reply["error"] = ev.get("text", "")
+        elif t == "stopped":
+            reply["stat"] = "중지됨"
+        elif t == "done":
+            n = sum(1 for st in reply["steps"] if st["type"] == "tool")
+            sp = max(speeds) if speeds else 0
+            reply["stat"] = f"{ev.get('seconds')}초" + (f", 도구 {n}번" if n else "") + (f", {sp:.1f} tok/s" if sp else "")
+            if speeds:
+                reply["speeds"] = speeds
+    if "stat" not in reply and "error" not in reply:
+        reply["error"] = "답이 끝나지 않았습니다."
+    return reply
+
+
+def _store_reply(job: _Job) -> None:
+    if not job.chat_id or not _CHAT_ID.match(job.chat_id):
+        return
+    p = _chats_dir() / f"{job.chat_id}.json"
+    try:
+        chat = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return  # deleted meanwhile, or never saved
+    msgs = chat.get("messages") or []
+    reply = _reply_from_events(job)
+    if msgs and msgs[-1].get("role") == "assistant" and msgs[-1].get("job") in (None, job.id):
+        msgs[-1] = reply  # the empty placeholder the page saved when it sent the question
+    else:
+        msgs.append(reply)
+    chat["messages"] = msgs
+    chat["updated"] = time.time()
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(chat, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+async def _run_job(job: _Job, req: AgentChatRequest) -> None:
+    try:
+        async for raw in _agent_stream(req):
+            await job.add(raw)
+    except asyncio.CancelledError:
+        await job.add(_sse({"type": "stopped"}))
+    except Exception as exc:
+        print(f"[deepsiki/agent] job {job.id} failed: {exc!r}")
+        await job.add(_sse({"type": "error", "text": f"에이전트 오류: {exc}"}))
+    finally:
+        job.done = True
+        job.finished_at = time.time()
+        async with job.cond:
+            job.cond.notify_all()
+        try:
+            await asyncio.to_thread(_store_reply, job)
+        except Exception as exc:
+            print(f"[deepsiki/agent] saving job {job.id} failed: {exc!r}")
+        now = time.time()
+        for k in [k for k, j in _jobs.items() if j.done and now - j.finished_at > _JOB_KEEP]:
+            del _jobs[k]
+
+
+async def _tail(job: _Job, start: int):
+    """Stream a job's events from index `start`; a ping every 10 s keeps idle links open."""
+    i = max(0, start)
+    while True:
+        while i < len(job.events):
+            yield job.events[i]
+            i += 1
+        if job.done:
+            return
+        ping = False
+        async with job.cond:
+            if i >= len(job.events) and not job.done:
+                try:
+                    await asyncio.wait_for(job.cond.wait(), 10)
+                except asyncio.TimeoutError:
+                    ping = True
+        if ping:
+            yield ": ping\n\n"
+
+
+def _stream(gen) -> StreamingResponse:
+    return StreamingResponse(
+        gen, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
+
+
 @router.post("/api/agent/chat")
 async def agent_chat(req: AgentChatRequest):
-    return StreamingResponse(
-        _agent_stream(req),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    job = _Job(req.chat_id)
+    _jobs[job.id] = job
+    await job.add(_sse({"type": "job", "id": job.id}))  # event 0: lets the page reconnect
+    job.task = asyncio.create_task(_run_job(job, req))
+    return _stream(_tail(job, 0))
+
+
+@router.get("/api/agent/jobs/{job_id}")
+async def agent_job(job_id: str, start: int = Query(0, alias="from")):
+    job = _jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="no such job")
+    return _stream(_tail(job, start))
+
+
+@router.post("/api/agent/jobs/{job_id}/stop")
+async def agent_job_stop(job_id: str):
+    job = _jobs.get(job_id)
+    if job and job.task and not job.done:
+        job.task.cancel()
+    return {"ok": True}
 
 
 @router.get("/agent")
 async def agent_page():
     return FileResponse(_deps["static_dir"] / "agent.html", headers={"Cache-Control": "no-cache"})
+
+
+# ---------------------------------------------------------------------------
+# Conversations, stored on the server so every device (PC window, iPad over Tailscale)
+# sees the same list. One JSON file per conversation: two devices editing different
+# conversations never overwrite each other.
+# ---------------------------------------------------------------------------
+_CHAT_ID = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+MAX_CHATS = 200
+
+
+def _chats_dir():
+    d = _deps["data_dir"] / "agent_chats"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _chat_path(chat_id: str):
+    if not _CHAT_ID.match(chat_id or ""):
+        raise HTTPException(status_code=400, detail="bad chat id")
+    return _chats_dir() / f"{chat_id}.json"
+
+
+def _list_chats() -> list[dict[str, Any]]:
+    out = []
+    for f in _chats_dir().glob("*.json"):
+        try:
+            c = json.loads(f.read_text(encoding="utf-8"))
+            out.append({"id": c["id"], "title": c.get("title", ""), "updated": c.get("updated", 0)})
+        except Exception:
+            continue
+    out.sort(key=lambda c: c["updated"], reverse=True)
+    return out
+
+
+@router.get("/api/agent/chats")
+async def list_chats():
+    return {"chats": await asyncio.to_thread(_list_chats)}
+
+
+@router.get("/api/agent/chats/{chat_id}")
+async def get_chat(chat_id: str):
+    p = _chat_path(chat_id)
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="no such chat")
+    return json.loads(await asyncio.to_thread(p.read_text, encoding="utf-8"))
+
+
+@router.put("/api/agent/chats/{chat_id}")
+async def put_chat(chat_id: str, request: Request):
+    p = _chat_path(chat_id)
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad json")
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+        raise HTTPException(status_code=400, detail="messages required")
+    chat = {
+        "id": chat_id,
+        "title": str(body.get("title") or "")[:80],
+        "messages": body["messages"],
+        "updated": time.time(),
+    }
+    tmp = p.with_suffix(".tmp")
+
+    def write():
+        tmp.write_text(json.dumps(chat, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+        # keep the newest MAX_CHATS
+        for old in _list_chats()[MAX_CHATS:]:
+            (_chats_dir() / f"{old['id']}.json").unlink(missing_ok=True)
+
+    await asyncio.to_thread(write)
+    return {"ok": True, "updated": chat["updated"]}
+
+
+@router.delete("/api/agent/chats/{chat_id}")
+async def delete_chat(chat_id: str):
+    _chat_path(chat_id).unlink(missing_ok=True)
+    return {"ok": True}

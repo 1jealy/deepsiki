@@ -1,5 +1,6 @@
 // 딥식이 agent mode: text chat that streams thinking, tool calls and the answer.
-// Conversations live in localStorage; the server is stateless (gets the whole thread each turn).
+// Conversations are stored on the server (/api/agent/chats) so every device sees the same list;
+// the chat endpoint itself is stateless (gets the whole thread each turn).
 (() => {
   const STORE = "deepsiki_agent_chats_v1";
   const TOOL_NAMES = {
@@ -45,15 +46,73 @@
     speedEl.classList.toggle("live", !ev.final);
   }
 
-  let chats = load();
-  let current = chats[0] ? chats[0].id : null;
+  // chats: [{id, title, updated, messages?}]; messages are fetched when a chat is opened
+  let chats = [];
+  let current = null;
   let controller = null;
 
-  function load() {
-    try { return JSON.parse(localStorage.getItem(STORE)) || []; } catch { return []; }
+  const api = (path, opts) => fetch(`/api/agent/chats${path}`, { credentials: "same-origin", ...opts });
+  const strip = (k, v) => (k === "el" ? undefined : v);  // DOM nodes ride on reply.steps while streaming
+
+  async function save(c = chat()) {
+    if (!c || !c.messages || !c.messages.length) return;  // an empty new chat stays local
+    try {
+      const r = await api(`/${c.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: c.title, messages: c.messages }, strip),
+      });
+      if (r.ok) c.updated = (await r.json()).updated;
+    } catch { /* offline: the next save carries it */ }
   }
-  function save() { localStorage.setItem(STORE, JSON.stringify(chats.slice(0, 100))); }
   function chat() { return chats.find((c) => c.id === current); }
+
+  async function openChat(c) {
+    if (!c.messages) {
+      try {
+        const r = await api(`/${c.id}`);
+        c.messages = r.ok ? (await r.json()).messages : [];
+      } catch { c.messages = []; }
+    }
+  }
+
+  // Pull the list from the server and take in what other devices changed.
+  async function sync() {
+    if (controller) return;  // never swap the thread out from under a running answer
+    let list;
+    try {
+      const r = await api("");
+      if (!r.ok) return;
+      list = (await r.json()).chats;
+    } catch { return; }
+    const known = new Map(chats.map((c) => [c.id, c]));
+    const next = list.map((s) => {
+      const mine = known.get(s.id);
+      if (mine && mine.updated >= s.updated) return mine;
+      return { ...s };  // new or changed elsewhere: messages reload on open
+    });
+    // keep a fresh chat that has not been saved yet
+    for (const c of chats) if (!c.updated && !list.some((s) => s.id === c.id)) next.unshift(c);
+    const before = chat();
+    chats = next;
+    if (!chat()) current = chats[0] ? chats[0].id : null;
+    const now = chat();
+    if (now && !now.messages) await openChat(now);
+    renderList();
+    if (now !== before || (now && now.updated !== (before && before.updated))) renderThread();
+    maybeResume();
+  }
+
+  // One-time move of the conversations this window kept in localStorage.
+  async function migrateLocal() {
+    if (localStorage.getItem(STORE + "_moved")) return;
+    let old = [];
+    try { old = JSON.parse(localStorage.getItem(STORE)) || []; } catch { /* nothing to move */ }
+    for (const c of old.reverse()) {  // oldest first, so the newest ends up on top
+      if (c && c.id && c.messages && c.messages.length) await save(c);
+    }
+    localStorage.setItem(STORE + "_moved", "1");
+  }
 
   // ---------- minimal, escaped markdown ----------
   function esc(s) {
@@ -147,7 +206,7 @@
   function renderThread() {
     thread.innerHTML = "";
     const c = chat();
-    if (!c || !c.messages.length) {
+    if (!c || !c.messages || !c.messages.length) {
       thread.append(el("div", "empty", "<h2>무엇을 도와드릴까요, 주인님?</h2>생각이 필요한 질문, 조사, PC 작업을 맡겨 주세요."));
       return;
     }
@@ -178,157 +237,229 @@
       del.setAttribute("aria-label", "대화 삭제");
       del.onclick = (e) => {
         e.stopPropagation();
+        if (controller) return;
         chats = chats.filter((x) => x.id !== c.id);
-        if (current === c.id) current = chats[0] ? chats[0].id : null;
-        save(); renderList(); renderThread();
+        api(`/${c.id}`, { method: "DELETE" }).catch(() => {});
+        if (current === c.id) {
+          current = chats[0] ? chats[0].id : null;
+          if (chat()) openChat(chat()).then(renderThread); else renderThread();
+        }
+        renderList();
       };
       li.append(t, del);
-      li.onclick = () => { if (controller) return; current = c.id; renderList(); renderThread(); };
+      li.onclick = async () => {
+        if (controller) return;
+        current = c.id;
+        renderList();
+        await openChat(c);
+        if (current === c.id) { renderThread(); maybeResume(); }
+      };
       chatList.append(li);
     }
   }
 
   function newChat() {
     if (controller) return;
-    const c = { id: String(Date.now()), title: "", messages: [] };
+    const c = { id: String(Date.now()), title: "", messages: [], updated: 0 };
     chats.unshift(c);
     current = c.id;
-    save(); renderList(); renderThread();
+    renderList(); renderThread();
     input.focus();
   }
 
   // ---------- sending ----------
+  let jobId = null;  // the answer this window is following, so 중지 can stop it on the server
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
   async function send() {
-    if (controller) { controller.abort(); return; }
+    if (controller) { stop(); return; }
     const text = input.value.trim();
     if (!text) return;
     if (!chat()) newChat();
     const c = chat();
+    await openChat(c);
     if (!c.title) c.title = text.slice(0, 40);
     c.messages.push({ role: "user", content: text });
     const reply = { role: "assistant", content: "", steps: [] };
     c.messages.push(reply);
     input.value = "";
     autosize();
-    save(); renderList(); renderThread();
+    renderList(); renderThread();
+    await save(c);  // the server saves the finished answer into this stored chat
 
+    const req = JSON.stringify({
+      messages: c.messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content || "" })),
+      effort: effortSel.value,
+      chat_id: c.id,
+    });
+    await follow(c, reply, (signal) =>
+      fetch("/api/agent/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: req, signal }));
+  }
+
+  function stop() {
+    if (jobId) fetch(`/api/agent/jobs/${jobId}/stop`, { method: "POST" }).catch(() => {});
+    if (controller) controller.abort();
+  }
+
+  // An answer that was still running when this page opened it (reload, another device).
+  const resumed = new Set();
+  function maybeResume() {
+    const c = chat();
+    if (controller || !c || !c.messages) return;
+    const r = c.messages[c.messages.length - 1];
+    if (!r || r.role !== "assistant" || !r.job || r.stat || r.error || resumed.has(r.job)) return;
+    resumed.add(r.job);
+    r.content = ""; r.steps = []; delete r.speeds;  // replayed from the first event
+    renderThread();
+    follow(c, r, (signal) => fetch(`/api/agent/jobs/${r.job}?from=0`, { signal }));
+  }
+
+  // Draw a reply's events as they arrive. The answer runs on the server, so a dropped
+  // connection (screen locked, app switched, network blip) only means reconnecting and
+  // asking for the events after the last one seen.
+  async function follow(c, reply, open) {
     const w = thread.lastElementChild;
-    const body = w.querySelector(".body"); // renderThread drew the (empty) reply already
-    let think = null, thinkStart = 0, toolEls = {};
+    const body = w.querySelector(".body"); // renderThread drew the reply already
+    let think = null, thinkStart = 0;
+    const toolEls = {};
+    let seen = 0, finished = false, note = null;
     const scroll = () => { if (log.scrollHeight - log.scrollTop - log.clientHeight < 160) log.scrollTop = log.scrollHeight; };
+    const setNote = (text) => {
+      if (!text) { if (note) note.remove(); note = null; return; }
+      if (!note) { note = el("div", "stat"); w.append(note); }
+      note.textContent = text;
+    };
+
+    function handle(ev) {
+      if (ev.type === "job") {
+        jobId = ev.id;
+        if (reply.job !== ev.id) { reply.job = ev.id; save(c); }  // lets other devices pick it up
+      } else if (ev.type === "meta") {
+        modelLabel.textContent = `${ev.local ? "로컬" : "API"}: ${ev.model}`;
+      } else if (ev.type === "thinking") {
+        if (!think) {
+          think = { type: "thinking", text: "" };
+          reply.steps.push(think);
+          thinkStart = performance.now();
+          const d = el("details", "think");
+          d.open = true;
+          d.append(el("summary", "live", "생각 중"), el("div", "inner"));
+          w.insertBefore(d, body);
+          think.el = d;
+        }
+        think.text += ev.text;
+        const inner = think.el.querySelector(".inner");
+        inner.textContent = think.text;
+        inner.scrollTop = inner.scrollHeight;
+      } else if (ev.type === "content" || ev.type === "tool_call") {
+        if (think) {
+          think.seconds = ((performance.now() - thinkStart) / 1000).toFixed(1);
+          think.el.open = false;
+          const sum = think.el.querySelector("summary");
+          sum.className = "";
+          sum.textContent = `생각 ${think.seconds}초`;
+          delete think.el;
+          think = null;
+        }
+        if (ev.type === "content") {
+          reply.content += ev.text;
+          body.innerHTML = md(reply.content);
+        } else {
+          const step = { type: "tool", name: ev.name, args: ev.args, result: "" };
+          reply.steps.push(step);
+          const d = el("details", "tool");
+          d.append(el("summary", "live", `<b>${esc(TOOL_NAMES[ev.name] || ev.name)}</b><span class="args">${esc(toolArg(ev.args))}</span>`), el("div", "inner"));
+          w.insertBefore(d, body);
+          toolEls[ev.id] = { d, step };
+          // text written before a tool call is a preface; keep it but start the answer fresh
+          if (reply.content.trim()) { reply.content += "\n\n"; }
+        }
+      } else if (ev.type === "speed") {
+        showSpeed(ev);
+        if (ev.final) {
+          reply.speeds = reply.speeds || [];
+          reply.speeds.push(ev.tps);
+        }
+      } else if (ev.type === "screen") {
+        setScreenLive(true);
+        showScreen(ev);
+      } else if (ev.type === "tool_result") {
+        setScreenLive(false);
+        const t = toolEls[ev.id];
+        if (t) {
+          t.step.result = ev.text;
+          t.d.querySelector(".inner").textContent = ev.text;
+          t.d.querySelector("summary").className = "";
+        }
+      } else if (ev.type === "error") {
+        reply.error = ev.text;
+        w.append(el("div", "error", esc(ev.text)));
+      } else if (ev.type === "stopped") {
+        reply.stat = "중지됨";
+        finished = true;
+      } else if (ev.type === "done") {
+        const tools = reply.steps.filter((s) => s.type === "tool").length;
+        const sp = reply.speeds && reply.speeds.length ? Math.max(...reply.speeds) : 0;
+        reply.stat = `${ev.seconds}초${tools ? `, 도구 ${tools}번` : ""}${sp ? `, ${sp.toFixed(1)} tok/s` : ""}`;
+        w.append(el("div", "stat", esc(reply.stat)));
+        finished = true;
+      }
+      scroll();
+    }
 
     controller = new AbortController();
+    const signal = controller.signal;
     sendBtn.textContent = "중지";
     sendBtn.classList.add("stop");
     sendBtn.disabled = false;
     try {
-      const res = await fetch("/api/agent/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messages: c.messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content || "" })),
-          effort: effortSel.value,
-        }),
-        signal: controller.signal,
-      });
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let k;
-        while ((k = buf.indexOf("\n\n")) >= 0) {
-          const line = buf.slice(0, k).trim();
-          buf = buf.slice(k + 2);
-          if (!line.startsWith("data:")) continue;
-          const ev = JSON.parse(line.slice(5));
-          if (ev.type === "meta") {
-            modelLabel.textContent = `${ev.local ? "로컬" : "API"}: ${ev.model}`;
-          } else if (ev.type === "thinking") {
-            if (!think) {
-              think = { type: "thinking", text: "" };
-              reply.steps.push(think);
-              thinkStart = performance.now();
-              const d = el("details", "think");
-              d.open = true;
-              d.append(el("summary", "live", "생각 중"), el("div", "inner"));
-              w.insertBefore(d, body);
-              think.el = d;
+      for (let fails = 0; ;) {
+        try {
+          const res = await open(signal);
+          if (res.status === 404) { reply.error = "서버가 다시 시작돼서 이 답을 이어받지 못했습니다."; break; }
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          fails = 0;
+          setNote(null);
+          const reader = res.body.getReader();
+          const dec = new TextDecoder();
+          let buf = "";
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let k;
+            while ((k = buf.indexOf("\n\n")) >= 0) {
+              const line = buf.slice(0, k).trim();
+              buf = buf.slice(k + 2);
+              if (!line.startsWith("data:")) continue;  // ": ping" keep-alives
+              seen++;
+              handle(JSON.parse(line.slice(5)));
             }
-            think.text += ev.text;
-            const inner = think.el.querySelector(".inner");
-            inner.textContent = think.text;
-            inner.scrollTop = inner.scrollHeight;
-          } else if (ev.type === "content" || ev.type === "tool_call") {
-            if (think) {
-              think.seconds = ((performance.now() - thinkStart) / 1000).toFixed(1);
-              think.el.open = false;
-              const sum = think.el.querySelector("summary");
-              sum.className = "";
-              sum.textContent = `생각 ${think.seconds}초`;
-              delete think.el;
-              think = null;
-            }
-            if (ev.type === "content") {
-              reply.content += ev.text;
-              body.innerHTML = md(reply.content);
-            } else {
-              const step = { type: "tool", name: ev.name, args: ev.args, result: "" };
-              reply.steps.push(step);
-              const d = el("details", "tool");
-              d.append(el("summary", "live", `<b>${esc(TOOL_NAMES[ev.name] || ev.name)}</b><span class="args">${esc(toolArg(ev.args))}</span>`), el("div", "inner"));
-              w.insertBefore(d, body);
-              toolEls[ev.id] = { d, step };
-              // text written before a tool call is a preface; keep it but start the answer fresh
-              if (reply.content.trim()) { reply.content += "\n\n"; }
-            }
-          } else if (ev.type === "speed") {
-            showSpeed(ev);
-            if (ev.final) {
-              reply.speeds = reply.speeds || [];
-              reply.speeds.push(ev.tps);
-            }
-          } else if (ev.type === "screen") {
-            setScreenLive(true);
-            showScreen(ev);
-          } else if (ev.type === "tool_result") {
-            setScreenLive(false);
-            const t = toolEls[ev.id];
-            if (t) {
-              t.step.result = ev.text;
-              t.d.querySelector(".inner").textContent = ev.text;
-              t.d.querySelector("summary").className = "";
-            }
-          } else if (ev.type === "error") {
-            reply.error = ev.text;
-            w.append(el("div", "error", esc(ev.text)));
-          } else if (ev.type === "done") {
-            const tools = reply.steps.filter((s) => s.type === "tool").length;
-            const sp = reply.speeds && reply.speeds.length ? Math.max(...reply.speeds) : 0;
-            reply.stat = `${ev.seconds}초${tools ? `, 도구 ${tools}번` : ""}${sp ? `, ${sp.toFixed(1)} tok/s` : ""}`;
-            w.append(el("div", "stat", esc(reply.stat)));
           }
-          scroll();
+          if (finished) break;
+          throw new Error("stream ended early");
+        } catch (err) {
+          if (signal.aborted) { if (!reply.stat) reply.stat = "중지됨"; break; }
+          fails++;
+          if (!reply.job || fails > 60) { reply.error = `연결 오류: ${err.message}`; break; }
+          setNote("연결이 끊겨 다시 잇는 중…");
+          await sleep(Math.min(1000 * fails, 5000));
+          if (signal.aborted) { if (!reply.stat) reply.stat = "중지됨"; break; }
+          // the rest of the answer, from the first event not yet seen
+          open = (sig) => fetch(`/api/agent/jobs/${reply.job}?from=${seen}`, { signal: sig });
         }
-      }
-    } catch (err) {
-      if (err.name !== "AbortError") {
-        reply.error = `연결 오류: ${err.message}`;
-      } else {
-        reply.stat = "중지됨";
       }
     } finally {
       for (const s of reply.steps) delete s.el;
       controller = null;
+      jobId = null;
       sendBtn.textContent = "보내기";
       sendBtn.classList.remove("stop");
       speedEl.classList.remove("live");
       setScreenLive(false);
       syncSend();
-      save();
-      renderThread();
+      save(c);
+      if (chat() === c) renderThread();
       input.focus();
     }
   }
@@ -364,4 +495,9 @@
   renderThread();
   syncSend();
   input.focus();
+  migrateLocal().then(sync);
+  // changes from other devices: when this window comes back, and every 15 s while visible
+  window.addEventListener("focus", sync);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) sync(); });
+  setInterval(() => { if (!document.hidden) sync(); }, 15000);
 })();

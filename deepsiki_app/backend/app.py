@@ -99,6 +99,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "api_reasoning_effort": "low",
     "sovits_voice": "voice",  # tools/GPT-SoVITS/ref/<id>.wav, see /api/voices
     "agent_reasoning_effort": "high",  # agent mode (/agent): off, low, high, max
+    # outside access to agent mode over Tailscale (remote_gate.py); both made on first run
+    "remote_access_password": "",
+    "remote_session_secret": "",
     "api_llm_key": "",
     "temperature": 0.88,
     "max_tokens": 120,
@@ -2704,8 +2707,15 @@ agent_mode.init(
     time_note=_time_note,
     static_dir=STATIC_DIR,
     screenshot=_browser_agent.screenshot_jpeg,
+    data_dir=DATA_DIR,
 )
 app.include_router(agent_mode.router)
+
+# Outside access: Tailscale devices may open agent mode after a password; nothing else.
+import remote_gate  # noqa: E402
+
+remote_gate.ensure_secrets(_load_settings, _save_settings)
+remote_gate.install(app, _load_settings)
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -2714,4 +2724,6 @@ if __name__ == "__main__":
     import uvicorn
 
     port = int(os.environ.get("DEEPSIKI_PORT", "48920"))
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
+    # every interface, so Tailscale devices can reach agent mode; remote_gate.py turns away
+    # everything that is not this PC or a logged-in Tailscale device
+    uvicorn.run(app, host=os.environ.get("DEEPSIKI_HOST", "0.0.0.0"), port=port, log_level="info")
