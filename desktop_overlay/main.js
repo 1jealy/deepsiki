@@ -120,10 +120,28 @@ function buildTrayMenu() {
       },
     },
     {
-      label: "종료",
+      label: "딥식이 완전히 끄기 (모델까지)",
+      click: () => stopEverything(),
+    },
+    {
+      label: "오버레이만 닫기",
       click: () => app.quit(),
     },
   ]);
+}
+
+// Turn off everything: backend, local LLM (frees VRAM/RAM), TTS, and this overlay.
+// stop_deepsiki.ps1 also ends this process, so it runs detached from it.
+function stopEverything() {
+  const script = path.join(__dirname, "..", "stop_deepsiki.ps1");
+  try {
+    const child = require("child_process").spawn("powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script],
+      { detached: true, stdio: "ignore", windowsHide: true });
+    child.unref();
+  } catch (_) {
+    app.quit();
+  }
 }
 
 // Agent mode: a normal window with the text chat that thinks and uses tools (/agent).

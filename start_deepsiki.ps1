@@ -66,7 +66,11 @@ if (-not $UseLocalLlm) {
 
     # Qwen4 keeps a KV cache on only a few of its layers: 8k -> 32k costs ~260MB VRAM (5.35 -> 5.6GB)
     # at the same ~20 tok/s; a 27.5k-token prompt runs at ~140 tok/s (measured 2026-12-10)
-    $CtxSize = if ($IsQwen4) { "32768" } else { "4096" }
+    # Two slots on Qwen4 (voice chat = slot 0, agent = slot 1) in one shared KV pool (--kv-unified),
+    # so the voice chat no longer wipes the agent's cached prompt and vice versa. The pool is the
+    # agent's 32k plus 4k for the voice chat's ~2-3k prompt.
+    $CtxSize = if ($IsQwen4) { "36864" } else { "4096" }
+    $Slots = if ($IsQwen4) { "2" } else { "1" }
     # The name the server reports (/v1/models): the model that is actually loaded
     $ModelAlias = if ($IsQwen4) { "Qwen4-35B-A3B-Heretic-v2-IQ4_XS" } else { [IO.Path]::GetFileNameWithoutExtension($ModelPath) }
     Write-Host "[1/3] 로컬 LLM 시작 ($(Split-Path -Leaf $ModelPath) + Vision) -> http://127.0.0.1:8080" -ForegroundColor Green
@@ -76,7 +80,7 @@ if (-not $UseLocalLlm) {
         "--host", "127.0.0.1",
         "--port", "8080",
         "-fit", "on",
-        "-np", "1",
+        "-np", $Slots,
         "-c", $CtxSize,
         "--reasoning", "off",
         "--threads", "6",
@@ -87,6 +91,7 @@ if (-not $UseLocalLlm) {
         # Backbone/KV/mmproj on 6GB VRAM, MoE experts in RAM, Engram table lazy-streamed from NVMe SSD!
         $LlamaArgs += @(
             "--jinja",
+            "--kv-unified",
             "--cpu-moe",
             "--load-mode", "mmap",
             "--lazy-mode", "on",
