@@ -32,6 +32,11 @@ if (-not $UseLocalLlm) {
     Write-Host "[1/3] 로컬 LLM (Gemma 4 E4B) 이미 실행 중 -> 재사용" -ForegroundColor DarkGreen
 } else {
     $LlamaExe = "$Root\tools\llama.cpp\llama-server.exe"
+    $Qwen4Dir = "$Root\models\qwen4"
+    $Qwen4Shard1 = "$Qwen4Dir\Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00001-of-00002.gguf"
+    $Qwen4Shard2 = "$Qwen4Dir\Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00002-of-00002.gguf"
+    $Qwen4Mmproj = "$Qwen4Dir\mmproj-F16.gguf"
+
     # Big models live on F: (C: is short on space); the old folder is still checked as a fallback.
     $BigModelDir = "F:\deepsiki_models"
     if (-not (Test-Path "$BigModelDir\gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q4_K_M.gguf")) { $BigModelDir = "$Root\models" }
@@ -41,8 +46,13 @@ if (-not $UseLocalLlm) {
     $BaseModel = "$Root\models\gemma-4-E4B-it-Q4_K_M.gguf"
     $GemmaMmproj = "$Root\models\gemma-4-E4B-mmproj-F16.gguf"
 
+    $IsQwen4 = $false
     $IsMoE26B = $false
-    if (Test-Path $Gemma26BModel) {
+    if ((Test-Path $Qwen4Shard1) -and (Test-Path $Qwen4Shard2)) {
+        $ModelPath = $Qwen4Shard1
+        $MmprojPath = $Qwen4Mmproj
+        $IsQwen4 = $true
+    } elseif (Test-Path $Gemma26BModel) {
         $ModelPath = $Gemma26BModel
         $MmprojPath = $Gemma26BMmproj
         $IsMoE26B = $true
@@ -54,6 +64,7 @@ if (-not $UseLocalLlm) {
         $MmprojPath = $GemmaMmproj
     }
 
+    $CtxSize = if ($IsQwen4) { "8192" } else { "4096" }
     Write-Host "[1/3] 로컬 LLM 시작 ($(Split-Path -Leaf $ModelPath) + Vision) -> http://127.0.0.1:8080" -ForegroundColor Green
     $LlamaArgs = @(
         "-m", $ModelPath,
@@ -62,12 +73,23 @@ if (-not $UseLocalLlm) {
         "--port", "8080",
         "-fit", "on",
         "-np", "1",
-        "-c", "4096",
+        "-c", $CtxSize,
         "--reasoning", "off",
         "--threads", "6",
         "--threads-batch", "10"
     )
-    if ($IsMoE26B) {
+    if ($IsQwen4) {
+        # Qwen4-35B-A3B UD-IQ4_XS on GTX 1660 Super 6GB + 32GB DDR4 + NVMe SSD:
+        # Backbone/KV/mmproj on 6GB VRAM, MoE experts in RAM, Engram table lazy-streamed from NVMe SSD!
+        $LlamaArgs += @(
+            "--jinja",
+            "--cpu-moe",
+            "--load-mode", "mmap",
+            "--lazy-mode", "on",
+            "-ot", "per_layer_token_embd=CPU",
+            "-ub", "1024"
+        )
+    } elseif ($IsMoE26B) {
         # Split MoE experts onto 32GB DDR4 RAM (--load-mode none prevents Windows cold mmap page-fault stalls!)
         $LlamaArgs += @("--cpu-moe", "--load-mode", "none")
         # -ub 1024 + --swa-full (measured 2026-12-09 on the real prompt, ~2.6k tokens):
