@@ -829,6 +829,7 @@ async def _on_startup() -> None:
     asyncio.create_task(asyncio.to_thread(_warmup_tts))
     asyncio.create_task(asyncio.to_thread(_warmup_ocr))
     asyncio.create_task(_warmup_llm())
+    asyncio.create_task(agent_mode.warmup())  # agent prompt into its own slot
     asyncio.create_task(_warmup_sovits())
 
 
@@ -1540,9 +1541,14 @@ LOCAL_NO_HAN_GRAMMAR = (
 )
 
 
+# llama-server slot of the voice chat; agent mode uses slot 1 (start_deepsiki.ps1 runs two on
+# Qwen4), so each keeps its own cached prompt
+VOICE_SLOT = 0
+
+
 def _apply_local_sampling(payload: dict[str, Any]) -> None:
     payload["temperature"] = min(float(payload.get("temperature") or 0.7), 0.7)
-    payload.update(top_p=0.8, top_k=20, min_p=0.0, grammar=LOCAL_NO_HAN_GRAMMAR)
+    payload.update(top_p=0.8, top_k=20, min_p=0.0, grammar=LOCAL_NO_HAN_GRAMMAR, id_slot=VOICE_SLOT)
 
 
 def _is_local_llm(cfg: dict[str, Any]) -> bool:
@@ -1668,6 +1674,7 @@ async def _call_llm_oneshot(
     }
     if _is_local_llm(cfg):
         payload["grammar"] = LOCAL_NO_HAN_GRAMMAR
+        payload["id_slot"] = VOICE_SLOT
     else:
         _apply_api_reasoning(cfg, payload)
     try:
@@ -1793,7 +1800,9 @@ async def _execute_llm_tool(
         except asyncio.TimeoutError:
             return "브라우저 작업 시간이 초과되었습니다."
 
-    if n in ("devtools_console", "devtools_network", "devtools_dom", "devtools_eval"):
+    if n in ("devtools_console", "devtools_network", "devtools_dom", "devtools_eval",
+             "devtools_storage", "devtools_sources", "devtools_perf",
+             "devtools_security", "devtools_websocket", "devtools_replay", "devtools_element"):
         # DevTools on the page the browser agent works on (agent mode); eval runs JS
         if not bool(cfg.get("browser_agent_enabled", True)):
             return "브라우저 에이전트 설정이 꺼져 있습니다."

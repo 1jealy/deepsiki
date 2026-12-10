@@ -419,7 +419,9 @@ class BrowserAgentManager:
             return log
         from collections import deque
 
-        log = {"console": deque(maxlen=300), "network": deque(maxlen=400), "doc_headers": {}, "since": time.time()}
+        # network rows: (time, method, status, type, url, failure, response or None, #number)
+        log = {"console": deque(maxlen=300), "network": deque(maxlen=400), "doc_headers": {},
+               "since": time.time(), "seq": 0, "ws": deque(maxlen=300), "doc_resp": None}
         self._devlogs[key] = log
 
         def on_console(msg):
@@ -436,18 +438,21 @@ class BrowserAgentManager:
         def on_response(resp):
             try:
                 req = resp.request
+                log["seq"] += 1
                 log["network"].append(
-                    (time.time(), req.method, resp.status, req.resource_type, resp.url[:200], "")
+                    (time.time(), req.method, resp.status, req.resource_type, resp.url[:200], "", resp, log["seq"])
                 )
                 if req.resource_type == "document" and req.frame == page.main_frame:
                     log["doc_headers"] = {"url": resp.url, "status": resp.status, "headers": dict(resp.headers)}
+                    log["doc_resp"] = resp
             except Exception:
                 pass
 
         def on_failed(req):
             try:
+                log["seq"] += 1
                 log["network"].append(
-                    (time.time(), req.method, 0, req.resource_type, req.url[:200], req.failure or "failed")
+                    (time.time(), req.method, 0, req.resource_type, req.url[:200], req.failure or "failed", None, log["seq"])
                 )
             except Exception:
                 pass
@@ -459,7 +464,22 @@ class BrowserAgentManager:
         page.on("pageerror", on_pageerror)
         page.on("response", on_response)
         page.on("requestfailed", on_failed)
+        def on_websocket(ws):
+            url = ws.url[:160]
+            log["ws"].append((time.time(), "open", url, ""))
+
+            def frame(direction):
+                def h(payload):
+                    data = payload if isinstance(payload, str) else f"(바이너리 {len(payload)}바이트)"
+                    log["ws"].append((time.time(), direction, url, data[:600]))
+                return h
+
+            ws.on("framesent", frame("보냄"))
+            ws.on("framereceived", frame("받음"))
+            ws.on("close", lambda _w=None: log["ws"].append((time.time(), "close", url, "")))
+
         page.on("close", on_close)
+        page.on("websocket", on_websocket)
         return log
 
     def _watch_context(self) -> None:
@@ -473,7 +493,8 @@ class BrowserAgentManager:
             ctx.on("page", self._watch_page)
 
     async def devtools(self, kind: str, arg: str, *, mode: str, cdp_url: str) -> str:
-        """DevTools for the agent: kind is console, network, dom (read) or eval (runs JS)."""
+        """DevTools for the agent: console, network (and #n request detail), dom, storage,
+        sources (list, read, search loaded scripts), perf (read) or eval (runs JS)."""
         async with self._lock:
             try:
                 page = await self._ensure_page(mode, cdp_url)
@@ -484,9 +505,9 @@ class BrowserAgentManager:
             log = self._watch_page(page)
             a = (arg or "").strip()
             reloaded = False
-            if kind in ("console", "network") and re.search(r"새로\s*고침|reload|refresh", a, re.I):
+            if kind in ("console", "network", "websocket", "security") and re.search(r"새로\s*고침|reload|refresh", a, re.I):
                 # load-time errors and requests happen before anyone listens: reload once
-                for k in ("console", "network"):
+                for k in ("console", "network", "ws"):
                     log[k].clear()
                 try:
                     await page.reload(wait_until="load", timeout=20000)
@@ -528,19 +549,50 @@ class BrowserAgentManager:
                     others = [f"{k}: {v[:120]}" for k, v in hd.items() if k not in sec][:25]
                     return (f"{head}문서 응답 {doc['status']} {doc['url']}\n[보안 관련 헤더]\n" + "\n".join(lines)
                             + "\n[기타 헤더]\n" + "\n".join(others))[:6000]
+                m = re.match(r"^(?:body|본문|상세|detail)?\s*#?(\d+)$", a, re.I)
+                if m:
+                    return await self._request_detail(head, rows, int(m.group(1)))
                 if a:
                     rows = [r for r in rows if a.lower() in r[4].lower() or a.lower() == r[3]]
                 bad = [r for r in rows if r[2] == 0 or r[2] >= 400]
                 by_type: dict[str, int] = {}
                 for r in rows:
                     by_type[r[3]] = by_type.get(r[3], 0) + 1
-                fmt = lambda r: f"{r[1]} {r[2] or 'FAIL'} {r[3]} {r[4]}" + (f" ({r[5]})" if r[5] else "")
+                fmt = lambda r: f"#{r[7]} {r[1]} {r[2] or 'FAIL'} {r[3]} {r[4]}" + (f" ({r[5]})" if r[5] else "")
                 out = [f"{head}네트워크: 요청 {len(rows)}개, 실패·오류 {len(bad)}개 ({note})",
                        "종류별: " + ", ".join(f"{k} {v}" for k, v in sorted(by_type.items(), key=lambda x: -x[1]))]
                 if bad:
                     out += ["[실패·오류 요청]"] + [fmt(r) for r in bad[-30:]]
                 out += ["[최근 요청]"] + [fmt(r) for r in rows[-30:]]
+                out.append("(요청 헤더·보낸 데이터·응답 본문은 '#번호'로 요청)")
                 return "\n".join(out)[:6000]
+
+            if kind == "storage":
+                return await self._storage(head, page, a)
+
+            if kind == "sources":
+                return await self._sources(head, page, list(log["network"]), a)
+
+            if kind == "perf":
+                return await self._perf(head, page)
+
+            if kind == "security":
+                return await self._security(head, page, log)
+
+            if kind == "websocket":
+                rows = list(log["ws"])
+                if a:
+                    rows = [r for r in rows if a.lower() in r[2].lower() or a.lower() in r[3].lower()]
+                conns = sorted({r[2] for r in rows if r[1] == "open"})
+                lines = [f"{time.strftime('%H:%M:%S', time.localtime(t))} {d} {txt}" for t, d, _u, txt in rows[-60:]]
+                return (f"{head}웹소켓: 연결 {len(conns)}개, 프레임 {len(rows)}개 ({note})\n"
+                        + "\n".join(f"연결: {c}" for c in conns) + "\n" + ("\n".join(lines) or "(프레임 없음)"))[:7000]
+
+            if kind == "replay":
+                return await self._replay(head, page, list(log["network"]), a)
+
+            if kind == "element":
+                return await self._element(head, page, a)
 
             if kind == "dom":
                 sel = a or "html"
@@ -614,6 +666,362 @@ class BrowserAgentManager:
                     out += "\n[실행 중 콘솔]\n" + "\n".join(logs)
                 return out[:8000]
             return f"알 수 없는 개발자 도구: {kind}"
+
+    # --- DevTools helpers -------------------------------------------------
+    @staticmethod
+    async def _body_text(resp, limit: int = 400_000) -> tuple[str, str]:
+        """(text, note) of a response body; binary bodies give only a note."""
+        try:
+            raw = await resp.body()
+        except Exception as exc:
+            return "", f"본문을 읽을 수 없음 ({str(exc)[:120]})"
+        ctype = (resp.headers.get("content-type") or "").lower()
+        textual = any(t in ctype for t in ("text", "json", "javascript", "xml", "html", "css", "x-www-form"))
+        if not textual and raw[:200].count(b"\x00"):
+            return "", f"바이너리 {len(raw):,}바이트 ({ctype or '종류 모름'})"
+        return raw[:limit].decode("utf-8", "replace"), f"{len(raw):,}바이트 {ctype}"
+
+    async def _security(self, head: str, page, log: dict) -> str:
+        """Security panel: TLS certificate, server address, security headers, cookie flags,
+        mixed content and third-party hosts."""
+        out = [head.rstrip()]
+        resp = log.get("doc_resp")
+        url = page.url or ""
+        if resp is not None:
+            try:
+                sec = await resp.security_details()
+            except Exception:
+                sec = None
+            try:
+                addr = await resp.server_addr()
+            except Exception:
+                addr = None
+            if sec:
+                vf = sec.get("validFrom")
+                vt = sec.get("validTo")
+                fmt_t = lambda t: time.strftime("%Y-%m-%d", time.localtime(t)) if t else "-"
+                days = int((vt - time.time()) / 86400) if vt else None
+                out.append(f"[인증서] {sec.get('protocol', '-')}, 대상 {sec.get('subjectName', '-')}, 발급 {sec.get('issuer', '-')}, "
+                           f"{fmt_t(vf)} ~ {fmt_t(vt)}" + (f" (남은 {days}일)" if days is not None else ""))
+            elif url.startswith("https"):
+                out.append("[인증서] 정보를 못 받음 ('새로고침'된 문서 응답이 필요할 수 있음)")
+            else:
+                out.append("[인증서] 없음: HTTPS가 아닌 페이지")
+            if addr:
+                out.append(f"[서버] {addr.get('ipAddress')}:{addr.get('port')}")
+        else:
+            out.append("문서 응답이 아직 기록되지 않았습니다. devtools_network '새로고침' 후 다시 보면 인증서까지 나옵니다.")
+        hd = (log.get("doc_headers") or {}).get("headers") or {}
+        checks = [
+            ("content-security-policy", "CSP 없음: XSS 방어선이 하나 빠짐"),
+            ("strict-transport-security", "HSTS 없음: HTTPS 강제가 안 됨"),
+            ("x-frame-options", "X-Frame-Options 없음 (CSP frame-ancestors가 없으면 클릭재킹 가능)"),
+            ("x-content-type-options", "X-Content-Type-Options 없음"),
+            ("referrer-policy", "Referrer-Policy 없음"),
+        ]
+        if hd:
+            miss = [msg for k, msg in checks if k not in hd]
+            csp = hd.get("content-security-policy", "")
+            if csp and ("unsafe-inline" in csp or "unsafe-eval" in csp):
+                miss.append("CSP에 unsafe-inline/unsafe-eval 허용")
+            if hd.get("access-control-allow-origin") == "*":
+                miss.append("CORS가 모든 출처(*) 허용")
+            out.append("[헤더 점검] " + ("; ".join(miss) if miss else "주요 보안 헤더 있음"))
+        try:
+            cookies = await page.context.cookies([url]) if url.startswith("http") else []
+        except Exception:
+            cookies = []
+        weak = [c["name"] for c in cookies if not c.get("httpOnly") or (url.startswith("https") and not c.get("secure"))]
+        out.append(f"[쿠키] {len(cookies)}개" + (f", HttpOnly·Secure가 빠진 것: {', '.join(weak[:15])}" if weak else ", 플래그 문제 없음"))
+        rows = list(log["network"])
+        if url.startswith("https"):
+            mixed = [r[4] for r in rows if r[4].startswith("http://")]
+            out.append(f"[혼합 콘텐츠] {len(mixed)}개" + ("".join(f"\n  {m}" for m in mixed[:10]) if mixed else ""))
+        host = urllib.parse.urlparse(url).hostname or ""
+        base = ".".join(host.split(".")[-2:])
+        third: dict[str, int] = {}
+        for r in rows:
+            h = urllib.parse.urlparse(r[4]).hostname or ""
+            if h and not h.endswith(base):
+                third[h] = third.get(h, 0) + 1
+        out.append(f"[외부 도메인 {len(third)}개] " + ", ".join(f"{h}({n})" for h, n in sorted(third.items(), key=lambda x: -x[1])[:20]))
+        return "\n".join(out)[:7000]
+
+    async def _replay(self, head: str, page, rows: list, a: str) -> str:
+        """Resend a recorded request (#n), optionally changed, or send a new one, with the
+        page's cookies and without CORS limits (the context's own request client)."""
+        spec: dict[str, Any] = {}
+        m = re.match(r"^#(\d+)\s*(?:\|\s*(.*))?$", a, re.S)
+        if m:
+            row = next((r for r in rows if r[7] == int(m.group(1))), None)
+            if not row or row[6] is None:
+                return f"{head}#{m.group(1)} 요청이 기록에 없습니다."
+            req = row[6].request
+            try:
+                hdrs = await req.all_headers()
+            except Exception:
+                hdrs = dict(req.headers)
+            spec = {"method": req.method, "url": req.url, "headers": hdrs, "body": req.post_data}
+            if m.group(2):
+                try:
+                    over = json.loads(m.group(2))
+                except ValueError:
+                    return f"{head}바꿀 내용은 JSON이어야 합니다 (예: #12 | {{\"body\": \"...\"}})."
+                if "headers" in over:
+                    spec["headers"] = {**spec["headers"], **over.pop("headers")}
+                spec.update(over)
+        else:
+            m2 = re.match(r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)(?:\s*\|\s*(.*))?$", a, re.I | re.S)
+            if not m2:
+                return f"{head}형식: '#번호', '#번호 | {{바꿀 JSON}}', 또는 'POST https://… | 본문'"
+            spec = {"method": m2.group(1).upper(), "url": urllib.parse.urljoin(page.url or "", m2.group(2)),
+                    "headers": {}, "body": m2.group(3)}
+        body = spec.get("body")
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False)
+            spec["headers"].setdefault("content-type", "application/json")
+        # headers the client sets itself
+        hdrs = {k: v for k, v in (spec.get("headers") or {}).items()
+                if not k.startswith(":") and k.lower() not in ("content-length", "host", "connection", "accept-encoding", "cookie")}
+        t0 = time.perf_counter()
+        try:
+            r = await page.context.request.fetch(spec["url"], method=spec["method"], headers=hdrs,
+                                                 data=body if body else None, timeout=20000)
+        except Exception as exc:
+            return f"{head}{spec['method']} {spec['url']} 보내기 실패: {str(exc)[:400]}"
+        ms = int((time.perf_counter() - t0) * 1000)
+        try:
+            raw = await r.body()
+        except Exception:
+            raw = b""
+        text = raw[:300_000].decode("utf-8", "replace")
+        if text.lstrip()[:1] in "{[":
+            try:
+                text = json.dumps(json.loads(text), ensure_ascii=False, indent=1)
+            except ValueError:
+                pass
+        out = [f"{head}{spec['method']} {spec['url']} -> {r.status} {r.status_text} ({ms}ms, {len(raw):,}바이트)"]
+        if body:
+            out += ["[보낸 본문]", str(body)[:1500]]
+        out += ["[응답 헤더]"] + [f"{k}: {v[:200]}" for k, v in list(r.headers.items())[:20]]
+        out += ["[응답 본문]", text[:5000] + (f"\n…({len(text):,}자 중 5,000자)" if len(text) > 5000 else "")]
+        return "\n".join(out)[:9000]
+
+    async def _element(self, head: str, page, sel: str) -> str:
+        """One element in depth: box, visibility, attributes, key computed styles, and the
+        event listeners attached to it (Chrome DevTools Protocol)."""
+        if not sel:
+            return f"{head}CSS 선택자를 주세요 (예: button#login, form)."
+        try:
+            info = await page.evaluate("""(sel) => {
+              const e = document.querySelector(sel);
+              if (!e) return null;
+              const r = e.getBoundingClientRect(), cs = getComputedStyle(e);
+              const keys = ['display','visibility','opacity','position','z-index','pointer-events','color','background-color','font-size','cursor','overflow'];
+              return {
+                tag: e.tagName.toLowerCase(), count: document.querySelectorAll(sel).length,
+                attrs: [...e.attributes].map(a => a.name + '=' + a.value.slice(0, 200)),
+                box: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+                inView: r.bottom > 0 && r.top < innerHeight && r.width > 0 && r.height > 0,
+                style: Object.fromEntries(keys.map(k => [k, cs.getPropertyValue(k)])),
+                text: (e.innerText || e.value || '').trim().slice(0, 300),
+                inline: [...e.attributes].filter(a => a.name.startsWith('on')).map(a => a.name + ': ' + a.value.slice(0, 200)),
+                path: (() => { const p = []; let n = e; while (n && n.nodeType === 1 && p.length < 6) { p.unshift(n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') + (n.classList.length ? '.' + [...n.classList].slice(0, 2).join('.') : '')); n = n.parentElement; } return p.join(' > '); })(),
+              };
+            }""", sel)
+        except Exception as exc:
+            return f"{head}선택자 '{sel}'를 실행하지 못했습니다: {exc}"
+        if not info:
+            return f"{head}'{sel}'에 맞는 요소가 없습니다."
+        out = [f"{head}<{info['tag']}> ({info['count']}개 중 첫 번째) {info['path']}",
+               f"위치·크기 x{info['box'][0]} y{info['box'][1]} {info['box'][2]}x{info['box'][3]}, 화면에 {'보임' if info['inView'] else '안 보임'}",
+               "[속성] " + (", ".join(info["attrs"]) or "(없음)"),
+               "[계산된 스타일] " + ", ".join(f"{k}: {v}" for k, v in info["style"].items())]
+        if info["text"]:
+            out.append(f"[텍스트] {info['text']}")
+        listeners: list[str] = []
+        try:
+            cdp = await page.context.new_cdp_session(page)
+            try:
+                # an object group makes the protocol return each listener's handler function
+                ev = await cdp.send("Runtime.evaluate", {"expression": f"document.querySelector({json.dumps(sel)})",
+                                                         "objectGroup": "deepsiki-devtools"})
+                oid = (ev.get("result") or {}).get("objectId")
+                if oid:
+                    got = await cdp.send("DOMDebugger.getEventListeners", {"objectId": oid, "depth": 0})
+                    for li in got.get("listeners", [])[:25]:
+                        loc = f"{li.get('scriptId')}:{li.get('lineNumber')}"
+                        src = ""
+                        if li.get("handler", {}).get("objectId"):
+                            fn = await cdp.send("Runtime.callFunctionOn", {
+                                "objectId": li["handler"]["objectId"],
+                                "functionDeclaration": "function () { return this.toString().slice(0, 300); }",
+                                "returnByValue": True})
+                            src = (fn.get("result") or {}).get("value") or ""
+                        listeners.append(f"{li.get('type')} (스크립트 {loc}{', 캡처' if li.get('useCapture') else ''}): {src}")
+            finally:
+                try:
+                    await cdp.send("Runtime.releaseObjectGroup", {"objectGroup": "deepsiki-devtools"})
+                except Exception:
+                    pass
+                await cdp.detach()
+        except Exception as exc:
+            listeners.append(f"(리스너를 읽지 못함: {str(exc)[:150]})")
+        out.append(f"[이벤트 리스너 {len([l for l in listeners if not l.startswith('(')])}개]")
+        out += listeners or ["(이 요소에 직접 붙은 리스너 없음, 부모나 document에 위임됐을 수 있음)"]
+        if info["inline"]:
+            out += ["[인라인 핸들러]"] + info["inline"]
+        return "\n".join(out)[:8000]
+
+    async def _request_detail(self, head: str, rows: list, num: int) -> str:
+        row = next((r for r in rows if r[7] == num), None)
+        if not row:
+            return f"{head}#{num} 요청이 기록에 없습니다. 먼저 devtools_network로 목록을 보세요."
+        resp = row[6]
+        out = [f"{head}#{num} {row[1]} {row[2] or 'FAIL'} {row[3]} {row[4]}"]
+        if resp is None:
+            return "\n".join(out + [f"실패: {row[5]}"])
+        req = resp.request
+        try:
+            rh = await req.all_headers()
+        except Exception:
+            rh = dict(req.headers)
+        out += ["[요청 헤더]"] + [f"{k}: {v[:300]}" for k, v in list(rh.items())[:30]]
+        post = req.post_data
+        if post:
+            out += ["[보낸 데이터]", post[:2000]]
+        out += ["[응답 헤더]"] + [f"{k}: {v[:300]}" for k, v in list(resp.headers.items())[:30]]
+        text, note = await self._body_text(resp)
+        out.append(f"[응답 본문] {note}")
+        if text:
+            if text.lstrip()[:1] in "{[":
+                try:
+                    text = json.dumps(json.loads(text), ensure_ascii=False, indent=1)
+                except ValueError:
+                    pass
+            out.append(text[:5000] + (f"\n…({len(text):,}자 중 5,000자)" if len(text) > 5000 else ""))
+        return "\n".join(out)[:9000]
+
+    async def _storage(self, head: str, page, a: str) -> str:
+        want = a.lower()
+        out = [head.rstrip()]
+        if want in ("", "cookies", "cookie", "쿠키"):
+            try:
+                cookies = await page.context.cookies([page.url])
+            except Exception as exc:
+                cookies, out = [], out + [f"쿠키를 읽지 못함: {exc}"]
+            out.append(f"[쿠키 {len(cookies)}개]")
+            for c in cookies[:40]:
+                flags = [f for f, on in (("HttpOnly", c.get("httpOnly")), ("Secure", c.get("secure"))) if on]
+                flags.append(f"SameSite={c.get('sameSite', '-')}")
+                exp = c.get("expires", -1)
+                exp_s = "세션" if exp in (-1, None) or exp < 0 else time.strftime("%Y-%m-%d", time.localtime(exp))
+                out.append(f"{c['name']}={str(c.get('value', ''))[:120]} ({c.get('domain')}{c.get('path')}, {', '.join(flags)}, 만료 {exp_s})")
+        if want in ("", "local", "localstorage", "session", "sessionstorage", "storage", "저장소", "idb", "indexeddb"):
+            try:
+                st = await page.evaluate("""async () => {
+                  const dump = (s) => { const o = {}; for (let i = 0; i < s.length; i++) { const k = s.key(i); o[k] = (s.getItem(k) || '').slice(0, 300); } return o; };
+                  let idb = [];
+                  try { idb = indexedDB.databases ? (await indexedDB.databases()).map(d => d.name + ' v' + d.version) : []; } catch (e) {}
+                  let sw = [];
+                  try { sw = navigator.serviceWorker ? (await navigator.serviceWorker.getRegistrations()).map(r => r.scope) : []; } catch (e) {}
+                  let caches_ = [];
+                  try { caches_ = self.caches ? await caches.keys() : []; } catch (e) {}
+                  return {local: dump(localStorage), session: dump(sessionStorage), idb, sw, caches: caches_};
+                }""")
+            except Exception as exc:
+                return "\n".join(out + [f"저장소를 읽지 못함: {exc}"])[:7000]
+            for name, label in (("local", "localStorage"), ("session", "sessionStorage")):
+                if want in ("", "storage", "저장소", name, name + "storage"):
+                    items = st.get(name) or {}
+                    out.append(f"[{label} {len(items)}개]")
+                    out += [f"{k} = {v}" for k, v in list(items.items())[:40]]
+            if want in ("", "storage", "저장소", "idb", "indexeddb"):
+                out.append("[IndexedDB] " + (", ".join(st.get("idb") or []) or "(없음)"))
+                out.append("[서비스 워커] " + (", ".join(st.get("sw") or []) or "(없음)"))
+                out.append("[Cache Storage] " + (", ".join(st.get("caches") or []) or "(없음)"))
+        return "\n".join(out)[:7000]
+
+    async def _sources(self, head: str, page, rows: list, a: str) -> str:
+        """Scripts the page loaded: list them, read one, or search all of them."""
+        scripts = [r for r in rows if r[3] == "script" and r[6] is not None]
+        try:
+            inline = await page.evaluate("() => [...document.scripts].filter(s => !s.src).map(s => s.text)")
+        except Exception:
+            inline = []
+        m = re.match(r"^(?:search|검색|찾기)\s+(.+)$", a, re.I | re.S)
+        if m:
+            needle = m.group(1).strip()
+            pat = re.compile(re.escape(needle), re.I)
+            hits: list[str] = []
+            sources = [(f"#{r[7]} {r[4][-70:]}", r[6]) for r in scripts] + [(f"인라인 {i + 1}", t) for i, t in enumerate(inline)]
+            for label, src in sources:
+                text = src if isinstance(src, str) else (await self._body_text(src, 3_000_000))[0]
+                for mt in list(pat.finditer(text))[:6]:
+                    s0, e0 = max(0, mt.start() - 120), min(len(text), mt.end() + 120)
+                    line = text.count("\n", 0, mt.start()) + 1
+                    hits.append(f"{label} 줄 {line}, 위치 {mt.start()}: …{text[s0:e0]}…".replace("\n", " ⏎ "))
+                if len(hits) >= 30:
+                    break
+            return (f"{head}'{needle}' 검색: 스크립트 {len(sources)}개에서 {len(hits)}곳\n" + "\n".join(hits or ["(없음)"]))[:9000]
+        m = re.match(r"^#?(\d+)(?:\s+(\d+))?$", a) or re.match(r"^인라인\s*(\d+)(?:\s+(\d+))?$", a)
+        if a and (m or not a.isdigit()):
+            start = int(m.group(2) or 0) if m else 0
+            if a.startswith("인라인"):
+                idx = int(m.group(1)) - 1
+                if not 0 <= idx < len(inline):
+                    return f"{head}인라인 스크립트 {idx + 1}번이 없습니다 (전체 {len(inline)}개)."
+                text, label = inline[idx], f"인라인 {idx + 1}"
+            else:
+                row = next((r for r in scripts if (m and r[7] == int(m.group(1))) or (not m and a.lower() in r[4].lower())), None)
+                if not row:
+                    return f"{head}'{a}' 스크립트가 기록에 없습니다. 인자 없이 목록을 먼저 보세요."
+                text, note = await self._body_text(row[6], 5_000_000)
+                label = f"#{row[7]} {row[4]} ({note})"
+            chunk = text[start:start + 7000]
+            more = f"\n…(전체 {len(text):,}자, 다음은 '{a.split()[0]} {start + 7000}')" if start + 7000 < len(text) else ""
+            return f"{head}{label}, {start:,}자부터:\n{chunk}{more}"[:9000]
+        out = [f"{head}스크립트: 외부 {len(scripts)}개, 인라인 {len(inline)}개 (읽기 '#번호', '#번호 시작위치', 전체 검색 'search 단어')"]
+        for r in scripts[-40:]:
+            size = r[6].headers.get("content-length", "")
+            out.append(f"#{r[7]} {r[2]} {r[4]}" + (f" ({int(size):,}바이트)" if size.isdigit() else ""))
+        for i, t in enumerate(inline[:20]):
+            out.append(f"인라인 {i + 1}: {len(t):,}자 {t.strip()[:80]!r}")
+        return "\n".join(out)[:7000]
+
+    async def _perf(self, head: str, page) -> str:
+        try:
+            p = await page.evaluate("""() => {
+              const nav = performance.getEntriesByType('navigation')[0] || {};
+              const res = performance.getEntriesByType('resource');
+              const paint = Object.fromEntries(performance.getEntriesByType('paint').map(e => [e.name, Math.round(e.startTime)]));
+              let lcp = null;
+              try { const l = performance.getEntriesByType('largest-contentful-paint'); if (l.length) lcp = Math.round(l[l.length - 1].startTime); } catch (e) {}
+              const big = res.map(r => ({u: r.name, s: r.transferSize || r.encodedBodySize || 0, d: Math.round(r.duration), t: r.initiatorType}))
+                .sort((a, b) => b.s - a.s).slice(0, 12);
+              const slow = res.map(r => ({u: r.name, d: Math.round(r.duration), t: r.initiatorType})).sort((a, b) => b.d - a.d).slice(0, 8);
+              const mem = performance.memory ? {used: performance.memory.usedJSHeapSize, limit: performance.memory.jsHeapSizeLimit} : null;
+              return {
+                ttfb: Math.round(nav.responseStart || 0), dom: Math.round(nav.domContentLoadedEventEnd || 0),
+                load: Math.round(nav.loadEventEnd || 0), transfer: nav.transferSize || 0, paint, lcp,
+                count: res.length, total: res.reduce((a, r) => a + (r.transferSize || 0), 0), big, slow, mem,
+                nodes: document.getElementsByTagName('*').length,
+                longtasks: (performance.getEntriesByType('longtask') || []).length,
+              };
+            }""")
+        except Exception as exc:
+            return f"{head}성능 정보를 읽지 못했습니다: {exc}"
+        kb = lambda b: f"{b / 1024:,.0f}KB"
+        out = [f"{head}성능: 첫 바이트 {p['ttfb']}ms, DOM 준비 {p['dom']}ms, 로드 완료 {p['load']}ms",
+               f"첫 그림 {p['paint'].get('first-paint', '-')}ms, 첫 콘텐츠 {p['paint'].get('first-contentful-paint', '-')}ms, LCP {p['lcp'] if p['lcp'] is not None else '-'}ms",
+               f"리소스 {p['count']}개, 전송 {kb(p['total'])} (문서 {kb(p['transfer'])}), DOM 요소 {p['nodes']:,}개"]
+        if p.get("mem"):
+            out.append(f"JS 메모리 {p['mem']['used'] / 1048576:,.1f}MB / 한도 {p['mem']['limit'] / 1048576:,.0f}MB")
+        out.append("[큰 리소스]")
+        out += [f"{kb(r['s'])} {r['d']}ms {r['t']} {r['u'][-110:]}" for r in p["big"] if r["s"]]
+        out.append("[느린 리소스]")
+        out += [f"{r['d']}ms {r['t']} {r['u'][-110:]}" for r in p["slow"]]
+        return "\n".join(out)[:6000]
 
     async def screenshot_jpeg(self) -> Optional[dict[str, Any]]:
         """The page the agent is working on, as a small JPEG (agent mode's live view).

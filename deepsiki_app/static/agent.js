@@ -9,6 +9,8 @@
     sys_status: "PC 상태", git_status: "Git 상태", clipboard_read: "클립보드",
     media: "미디어", timer: "타이머", terminal_watch: "터미널 감시",
     devtools_console: "콘솔", devtools_network: "네트워크", devtools_dom: "요소", devtools_eval: "JS 실행",
+    devtools_storage: "저장소", devtools_sources: "소스", devtools_perf: "성능",
+    devtools_security: "보안", devtools_websocket: "웹소켓", devtools_replay: "요청 재전송", devtools_element: "요소 상세",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -52,7 +54,7 @@
   let controller = null;
 
   const api = (path, opts) => fetch(`/api/agent/chats${path}`, { credentials: "same-origin", ...opts });
-  const strip = (k, v) => (k === "el" ? undefined : v);  // DOM nodes ride on reply.steps while streaming
+  const strip = (k, v) => (k === "el" || k === "live" ? undefined : v);  // DOM nodes ride on reply.steps while streaming
 
   async function save(c = chat()) {
     if (!c || !c.messages || !c.messages.length) return;  // an empty new chat stays local
@@ -76,9 +78,24 @@
     }
   }
 
+  // A page left open on a phone keeps running old code after an update; reload it when
+  // agent.js changes on the server (never in the middle of an answer).
+  let codeTag = null;
+  async function checkCode() {
+    try {
+      const r = await fetch("/static/agent.js", { method: "HEAD", cache: "no-store" });
+      const tag = r.headers.get("etag") || r.headers.get("last-modified");
+      if (!tag) return false;
+      if (codeTag && tag !== codeTag && !controller) { location.reload(); return true; }
+      codeTag = tag;
+    } catch { /* offline */ }
+    return false;
+  }
+
   // Pull the list from the server and take in what other devices changed.
   async function sync() {
     if (controller) return;  // never swap the thread out from under a running answer
+    if (await checkCode()) return;
     let list;
     try {
       const r = await api("");
@@ -210,7 +227,7 @@
       thread.append(el("div", "empty", "<h2>무엇을 도와드릴까요, 주인님?</h2>생각이 필요한 질문, 조사, PC 작업을 맡겨 주세요."));
       return;
     }
-    for (const m of c.messages) {
+    c.messages.forEach((m, i) => {
       const w = el("div", `msg ${m.role}`);
       if (m.role === "user") {
         const b = el("div", "bubble");
@@ -222,10 +239,130 @@
         if (m.error) w.append(el("div", "error", esc(m.error)));
         if (m.stat) w.append(el("div", "stat", esc(m.stat)));
       }
+      // finished messages only: the one being written is still in the stream's hands
+      const running = m.role === "assistant" && (m.live || (m.job && !m.stat && !m.error));
+      if (!running) w.append(msgActions(c, i));
       thread.append(w);
-    }
+    });
     log.scrollTop = log.scrollHeight;
   }
+  function msgActions(c, i) {
+    const bar = el("div", "msg-actions");
+    const m = c.messages[i];
+    const isLast = i === c.messages.length - 1;
+    if (m.role === "assistant" && isLast) {
+      const re = el("button", "", "다시 생성");
+      re.type = "button";
+      re.onclick = () => reroll(c);
+      bar.append(re);
+    }
+    const del = el("button", "", "삭제");
+    del.type = "button";
+    del.setAttribute("aria-label", m.role === "user" ? "내 메시지 삭제" : "답변 삭제");
+    del.onclick = () => deleteMessage(c, i);
+    bar.append(del);
+    return bar;
+  }
+
+  // ---------- confirm before deleting, then offer undo ----------
+  const dlg = $("confirm");
+  function askDelete({ title, body, quote }) {
+    $("confirm-title").textContent = title;
+    $("confirm-body").textContent = body;
+    const q = $("confirm-quote");
+    q.hidden = !quote;
+    q.textContent = quote || "";
+    dlg.showModal();
+    $("confirm-cancel").focus();  // the safe choice is the default
+    // answered by the buttons themselves (the dialog's close event is not dispatched reliably
+    // in every embedded browser); Esc counts as 취소
+    return new Promise((resolve) => {
+      const done = (yes) => {
+        $("confirm-ok").onclick = $("confirm-cancel").onclick = dlg.oncancel = null;
+        if (dlg.open) dlg.close();
+        resolve(yes);
+      };
+      $("confirm-ok").onclick = () => done(true);
+      $("confirm-cancel").onclick = () => done(false);
+      dlg.oncancel = (e) => { e.preventDefault(); done(false); };
+    });
+  }
+
+  let toastTimer = null;
+  function toast(text, undo) {
+    const t = $("toast");
+    $("toast-text").textContent = text;
+    const btn = $("toast-undo");
+    btn.hidden = !undo;
+    btn.onclick = async () => { hide(); if (undo) await undo(); };
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    const hide = () => { t.hidden = true; clearTimeout(toastTimer); };
+    toastTimer = setTimeout(hide, 8000);
+  }
+
+  const preview = (s) => { s = (s || "").trim(); return s.length > 160 ? s.slice(0, 160) + "…" : s; };
+
+  async function deleteMessage(c, i) {
+    if (controller) return;
+    const m = c.messages[i];
+    const mine = m.role === "user";
+    const ok = await askDelete({
+      title: mine ? "이 메시지를 삭제할까요?" : "이 답변을 삭제할까요?",
+      body: "대화에서 빠집니다. 바로 아래 알림에서 되돌릴 수 있어요.",
+      quote: preview(m.content) || "(빈 답변)",
+    });
+    if (!ok || controller) return;
+    const [removed] = c.messages.splice(i, 1);
+    save(c);
+    renderThread();
+    toast(mine ? "메시지를 삭제했습니다" : "답변을 삭제했습니다", async () => {
+      c.messages.splice(Math.min(i, c.messages.length), 0, removed);
+      await save(c);
+      if (chat() === c) renderThread();
+    });
+  }
+
+  async function deleteChat(c) {
+    if (controller) return;
+    await openChat(c);
+    const n = (c.messages || []).length;
+    const ok = await askDelete({
+      title: "대화를 삭제할까요?",
+      body: `메시지 ${n}개가 휴지통으로 갑니다. 30일 동안 보관되고, 바로 아래 알림에서 되돌릴 수 있어요.`,
+      quote: c.title || "새 대화",
+    });
+    if (!ok || controller) return;
+    chats = chats.filter((x) => x.id !== c.id);
+    if (c.updated) await api(`/${c.id}`, { method: "DELETE" }).catch(() => {});
+    if (current === c.id) {
+      current = chats[0] ? chats[0].id : null;
+      if (chat()) await openChat(chat());
+      renderThread();
+    }
+    renderList();
+    toast("대화를 휴지통으로 옮겼습니다", async () => {
+      if (c.updated) {
+        const r = await api(`/${c.id}/restore`, { method: "POST" }).catch(() => null);
+        if (!r || !r.ok) { toast("되돌리지 못했습니다"); return; }
+      }
+      if (!chats.some((x) => x.id === c.id)) chats.unshift(c);
+      current = c.id;
+      await sync();
+      renderList(); renderThread();
+    });
+  }
+
+  // Throw away the last answer and ask again with the same conversation.
+  async function reroll(c) {
+    if (controller) return;
+    const last = c.messages[c.messages.length - 1];
+    if (!last || last.role !== "assistant") return;
+    c.messages.pop();
+    if (!c.messages.length || c.messages[c.messages.length - 1].role !== "user") { save(c); renderThread(); return; }
+    await answer(c);
+  }
+
   function renderList() {
     chatList.innerHTML = "";
     for (const c of chats) {
@@ -237,14 +374,7 @@
       del.setAttribute("aria-label", "대화 삭제");
       del.onclick = (e) => {
         e.stopPropagation();
-        if (controller) return;
-        chats = chats.filter((x) => x.id !== c.id);
-        api(`/${c.id}`, { method: "DELETE" }).catch(() => {});
-        if (current === c.id) {
-          current = chats[0] ? chats[0].id : null;
-          if (chat()) openChat(chat()).then(renderThread); else renderThread();
-        }
-        renderList();
+        deleteChat(c);
       };
       li.append(t, del);
       li.onclick = async () => {
@@ -280,10 +410,15 @@
     await openChat(c);
     if (!c.title) c.title = text.slice(0, 40);
     c.messages.push({ role: "user", content: text });
-    const reply = { role: "assistant", content: "", steps: [] };
-    c.messages.push(reply);
     input.value = "";
     autosize();
+    await answer(c);
+  }
+
+  // Answer the conversation as it stands (its last message is the user's).
+  async function answer(c) {
+    const reply = { role: "assistant", content: "", steps: [], live: true };
+    c.messages.push(reply);
     renderList(); renderThread();
     await save(c);  // the server saves the finished answer into this stored chat
 
@@ -309,7 +444,7 @@
     const r = c.messages[c.messages.length - 1];
     if (!r || r.role !== "assistant" || !r.job || r.stat || r.error || resumed.has(r.job)) return;
     resumed.add(r.job);
-    r.content = ""; r.steps = []; delete r.speeds;  // replayed from the first event
+    r.content = ""; r.steps = []; delete r.speeds; r.live = true;  // replayed from the first event
     renderThread();
     follow(c, r, (signal) => fetch(`/api/agent/jobs/${r.job}?from=0`, { signal }));
   }
@@ -441,16 +576,27 @@
         } catch (err) {
           if (signal.aborted) { if (!reply.stat) reply.stat = "중지됨"; break; }
           fails++;
-          if (!reply.job || fails > 60) { reply.error = `연결 오류: ${err.message}`; break; }
+          if (!reply.job) {
+            // the job id never reached this page; the server also wrote it onto the stored chat
+            try {
+              const r = await api(`/${c.id}`);
+              const last = r.ok ? (await r.json()).messages.at(-1) : null;
+              if (last && last.role === "assistant" && last.job) reply.job = last.job;
+            } catch { /* still offline: try again below */ }
+          }
+          if ((!reply.job && fails > 3) || fails > 60) { reply.error = `연결 오류: ${err.message}`; break; }
           setNote("연결이 끊겨 다시 잇는 중…");
           await sleep(Math.min(1000 * fails, 5000));
           if (signal.aborted) { if (!reply.stat) reply.stat = "중지됨"; break; }
           // the rest of the answer, from the first event not yet seen
-          open = (sig) => fetch(`/api/agent/jobs/${reply.job}?from=${seen}`, { signal: sig });
+          open = reply.job
+            ? (sig) => fetch(`/api/agent/jobs/${reply.job}?from=${seen}`, { signal: sig })
+            : async () => { throw new Error("답 번호를 아직 못 받음"); };  // never resend the question
         }
       }
     } finally {
       for (const s of reply.steps) delete s.el;
+      delete reply.live;
       controller = null;
       jobId = null;
       sendBtn.textContent = "보내기";
@@ -474,12 +620,7 @@
   }
 
   input.addEventListener("input", autosize);
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      send();
-    }
-  });
+  // Enter only adds a line: messages go out with the 보내기 button
   sendBtn.addEventListener("click", send);
   $("new-chat").addEventListener("click", newChat);
   screenToggle.addEventListener("click", () => {

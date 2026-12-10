@@ -13,7 +13,7 @@
       <div class="brand">딥식이 에이전트</div>
       <button id="new-chat" class="btn" type="button">새 대화</button>
       <ul id="chat-list"></ul>
-      <div class="side-foot">대화는 이 창에만 저장돼요.</div>
+      <div class="side-foot">대화는 딥식이 서버에 저장돼서 모든 기기에서 보여요.</div>
     </aside>
     <main class="stage">
       <header class="toolbar">
@@ -34,7 +34,7 @@
             <textarea id="input" rows="1" aria-label="메시지" placeholder="무엇이든 시켜 보세요"></textarea>
             <button id="send" type="button">보내기</button>
           </div>
-          <p class="hint">Enter 보내기, Shift+Enter 줄바꿈</p>
+          <p class="hint">Enter는 줄바꿈, 보내기 버튼으로 보냅니다</p>
         </div>
       </div>
     </main>
@@ -50,6 +50,19 @@
         <div class="screen-meta" id="screen-meta"></div>
       </div>
     </section>
+  </div>
+  <dialog id="confirm" class="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-body"></p>
+    <blockquote id="confirm-quote" hidden></blockquote>
+    <div class="confirm-actions">
+      <button class="btn" id="confirm-cancel" type="button">취소</button>
+      <button class="btn danger" id="confirm-ok" type="button">삭제</button>
+    </div>
+  </dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden>
+    <span id="toast-text"></span>
+    <button id="toast-undo" class="btn" type="button">되돌리기</button>
   </div>
   <script src="/static/agent.js"></script>
 </body>

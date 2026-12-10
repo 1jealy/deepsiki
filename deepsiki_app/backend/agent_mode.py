@@ -55,7 +55,9 @@ def init(
 
 # Tools that work in the browser: the page shows a live view of it while they run.
 SCREEN_TOOLS = {"browser_read", "browser_goal", "youtube_play", "launch_app",
-                "devtools_console", "devtools_network", "devtools_dom", "devtools_eval"}
+                "devtools_console", "devtools_network", "devtools_dom", "devtools_eval",
+                "devtools_storage", "devtools_sources", "devtools_perf",
+                "devtools_security", "devtools_websocket", "devtools_replay", "devtools_element"}
 
 
 async def _screen_event(tool: str) -> Optional[dict[str, Any]]:
@@ -97,8 +99,22 @@ TOOLS = [
     _fn("browser_goal", "주인님 브라우저에서 URL을 열거나 클릭·입력 같은 작업을 한다.", "URL 또는 할 일"),
     _fn("devtools_console", "개발자 도구 콘솔: 주인님 브라우저 현재 탭의 console 로그·JS 오류. 사이트 오류 원인 찾을 때.",
         "비우면 전체, 'error'면 오류·경고만. '새로고침'을 붙이면 새로고침해서 로드 때 오류까지 잡는다", False),
-    _fn("devtools_network", "개발자 도구 네트워크: 현재 탭의 요청 목록, 실패·4xx/5xx 요청, 문서 응답 헤더(보안 헤더 포함).",
-        "비우면 전체, URL 일부나 종류(xhr, fetch, script, image)로 거르기, 'headers'면 보안 헤더. '새로고침'을 붙이면 새로 받는다", False),
+    _fn("devtools_network", "개발자 도구 네트워크: 현재 탭의 요청 목록(#번호), 실패·4xx/5xx 요청, 문서 응답 헤더(보안 헤더 포함). '#번호'로 그 요청의 요청 헤더·보낸 데이터·응답 본문(JSON 등)까지 본다. API 응답 확인에 쓴다.",
+        "비우면 전체, URL 일부나 종류(xhr, fetch, script, image)로 거르기, 'headers'면 보안 헤더, '#12'면 12번 요청 상세. '새로고침'을 붙이면 새로 받는다", False),
+    _fn("devtools_storage", "개발자 도구 애플리케이션: 현재 탭의 쿠키(HttpOnly·Secure·SameSite·만료), localStorage, sessionStorage, IndexedDB, 서비스 워커, 캐시.",
+        "비우면 전체, 'cookies', 'local', 'session', 'idb' 중 하나", False),
+    _fn("devtools_sources", "개발자 도구 소스: 현재 탭이 불러온 자바스크립트 목록, 한 파일 읽기, 모든 스크립트에서 단어 검색(함수·API 주소·키 찾기).",
+        "비우면 목록, '#12'면 그 파일, '#12 7000'이면 7000자부터, 'search 단어'면 전체 검색", False),
+    _fn("devtools_security", "개발자 도구 보안: 현재 탭의 TLS 인증서(발급자·만료), 서버 IP, 보안 헤더 점검, 쿠키 플래그, 혼합 콘텐츠, 외부 도메인.",
+        "'새로고침'을 붙이면 새로 받아서 인증서까지 확인", False),
+    _fn("devtools_websocket", "개발자 도구 웹소켓: 현재 탭의 웹소켓 연결과 주고받은 메시지(프레임). 실시간 채팅·게임 통신 분석.",
+        "비우면 전체, 단어로 거르기. '새로고침'을 붙이면 처음부터 기록", False),
+    _fn("devtools_replay", "네트워크 요청 다시 보내기: 기록된 요청(#번호)을 그대로 또는 바꿔서, 또는 새 요청을 페이지의 쿠키로 보내고 응답을 본다 (CORS 제한 없음). API 동작 확인·파라미터 변조 테스트에 쓴다.",
+        "'#12' 그대로, '#12 | {\"body\": \"...\", \"headers\": {...}, \"url\": \"...\"}' 바꿔서, 'POST /api/x | 본문' 새 요청"),
+    _fn("devtools_element", "개발자 도구 요소 상세: CSS 선택자 하나의 위치·크기, 보이는지, 속성, 계산된 스타일, 붙은 이벤트 리스너와 그 함수 소스.",
+        "CSS 선택자 (예: button#login)"),
+    _fn("devtools_perf", "개발자 도구 성능: 현재 탭의 로딩 시간(첫 바이트, DOM, LCP), 큰·느린 리소스, JS 메모리, DOM 크기.",
+        "(비워도 됨)", False),
     _fn("devtools_dom", "개발자 도구 요소: 현재 탭의 페이지 구조(제목, 폼, 스크립트, iframe) 또는 CSS 선택자에 맞는 요소의 HTML.",
         "CSS 선택자 (비우면 페이지 구조 요약)", False),
     _fn("devtools_eval", "개발자 도구 콘솔에서 자바스크립트 실행: 현재 탭에서 코드를 실행하고 결과(JSON)와 그동안의 콘솔 출력을 받는다. 함수 소스 보기, 변수 확인, DOM 조작에 쓴다.",
@@ -290,19 +306,27 @@ _ANSWER_RESERVE = 6000  # tokens kept free for the final answer (local model)
 _TOOLS_OFF_BELOW = 7000  # with less free context than this, answer now without more tools
 
 
-async def _local_n_ctx(session: aiohttp.ClientSession, endpoint: str) -> int:
-    """llama-server's context size (/props), read each request: the server may be restarted
-    with another -c, and a read during model loading must not stick."""
+# llama-server runs two slots on Qwen4 (start_deepsiki.ps1): the voice chat keeps slot 0 and
+# agent mode slot 1, so neither wipes the other's cached prompt. They share one 36k KV pool;
+# the agent plans for at most 32k of it, leaving the voice chat its ~3k.
+AGENT_SLOT = 1
+AGENT_CTX = 32768
+
+
+async def _local_n_ctx(session: aiohttp.ClientSession, endpoint: str) -> tuple[int, int]:
+    """(context size, slot count) from llama-server's /props, read each request: the server may
+    be restarted with another -c, and a read during model loading must not stick."""
     base = endpoint.split("/v1/")[0]
     try:
         async with session.get(f"{base}/props", timeout=aiohttp.ClientTimeout(total=3)) as r:
             props = await r.json()
             n = int((props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx") or 0)
+            slots = int(props.get("total_slots") or 1)
             if n > 0:
-                return n
+                return n, slots
     except Exception:
         pass
-    return 8192
+    return 8192, 1
 
 
 def _size(messages: list[dict[str, Any]]) -> int:
@@ -366,9 +390,12 @@ async def _agent_stream(req: AgentChatRequest):
     timeout = aiohttp.ClientTimeout(total=300, sock_read=180)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         n_ctx = 0
+        slot: Optional[int] = None
         tok_per_char = 0.6  # recalibrated from the server's prompt token count each step
         if local:
-            n_ctx = await _local_n_ctx(session, endpoint)
+            n_ctx, n_slots = await _local_n_ctx(session, endpoint)
+            n_ctx = min(n_ctx, AGENT_CTX)
+            slot = AGENT_SLOT if n_slots >= 2 else None
             try:
                 async with session.get(endpoint.replace("/chat/completions", "/models"),
                                        timeout=aiohttp.ClientTimeout(total=3)) as r:
@@ -418,6 +445,8 @@ async def _agent_stream(req: AgentChatRequest):
                 # Qwen's recommended sampling: less drift into Chinese. The voice chat's no-Han
                 # grammar can't be used here: llama-server rejects a custom grammar with tools.
                 payload.update(top_p=0.8, top_k=20, min_p=0.0)
+                if slot is not None:
+                    payload["id_slot"] = slot
             else:
                 if effort == "off":
                     payload["thinking"] = {"type": "disabled"}
@@ -540,6 +569,45 @@ async def _agent_stream(req: AgentChatRequest):
     yield _sse({"type": "done", "seconds": round(time.perf_counter() - t0, 1), "steps": MAX_STEPS})
 
 
+async def warmup() -> None:
+    """Process the agent's fixed prefix (system prompt + tool list, ~1,800 tokens) into its own
+    llama-server slot at start-up, so the first question starts in ~2s instead of ~25s."""
+    cfg = _deps["load_settings"]()
+    if not _deps["is_local_llm"](cfg):
+        return
+    endpoint, headers, model, _ = _target(cfg)
+    base = endpoint.split("/v1/")[0]
+    timeout = aiohttp.ClientTimeout(total=300)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for _ in range(150):  # the model may still be loading
+                try:
+                    async with session.get(f"{base}/health", timeout=aiohttp.ClientTimeout(total=3)) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    pass
+                await asyncio.sleep(2)
+            _, n_slots = await _local_n_ctx(session, endpoint)
+            payload: dict[str, Any] = {
+                "model": model, "max_tokens": 1, "temperature": 0.6, "tools": TOOLS,
+                # the same bytes a real request starts with: SYSTEM_PROMPT is kept constant
+                "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "안녕"}],
+                "chat_template_kwargs": {"enable_thinking": False},
+                "top_p": 0.8, "top_k": 20, "min_p": 0.0,
+            }
+            if n_slots >= 2:
+                payload["id_slot"] = AGENT_SLOT
+            t0 = time.perf_counter()
+            async with session.post(endpoint, json=payload, headers=headers) as r:
+                data = await r.json()
+        t = data.get("timings") or {}
+        print(f"[deepsiki/agent] warmup: {t.get('prompt_n')} tokens in {time.perf_counter() - t0:.1f}s "
+              f"(slot {payload.get('id_slot', 'auto')})")
+    except Exception as exc:
+        print(f"[deepsiki/agent] warmup skipped: {exc!r}")
+
+
 # ---------------------------------------------------------------------------
 # Answers run as server-side jobs, not inside the request that shows them. A phone that
 # locks its screen, a browser sent to the background or a network blip used to cancel the
@@ -575,6 +643,39 @@ class _Job:
 
 
 _jobs: dict[str, _Job] = {}
+
+
+def _jlog(msg: str) -> None:
+    """data/agent_jobs.log: who started, dropped, rejoined and finished which answer."""
+    line = f"{time.strftime('%m-%d %H:%M:%S')} {msg}"
+    print(f"[deepsiki/agent] {line}")
+    try:
+        with open(_deps["data_dir"] / "agent_jobs.log", "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _mark_job(job: _Job) -> None:
+    """Write the job id onto the conversation's pending reply, so a page that opens the chat
+    (a reload, another device) can rejoin the answer even if the sending page never saved it."""
+    if not job.chat_id or not _CHAT_ID.match(job.chat_id):
+        return
+    p = _chats_dir() / f"{job.chat_id}.json"
+    try:
+        chat = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    msgs = chat.get("messages") or []
+    if msgs and msgs[-1].get("role") == "assistant" and not msgs[-1].get("stat") and not msgs[-1].get("error"):
+        msgs[-1]["job"] = job.id
+    else:
+        msgs.append({"role": "assistant", "content": "", "steps": [], "job": job.id})
+    chat["messages"] = msgs
+    chat["updated"] = time.time()
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(chat, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
 
 
 def _reply_from_events(job: _Job) -> dict[str, Any]:
@@ -659,6 +760,8 @@ async def _run_job(job: _Job, req: AgentChatRequest) -> None:
     finally:
         job.done = True
         job.finished_at = time.time()
+        r = _reply_from_events(job)
+        _jlog(f"job {job.id} end: {r.get('stat') or r.get('error')} ({len(r['content'])} chars, chat {job.chat_id})")
         async with job.cond:
             job.cond.notify_all()
         try:
@@ -670,9 +773,19 @@ async def _run_job(job: _Job, req: AgentChatRequest) -> None:
             del _jobs[k]
 
 
-async def _tail(job: _Job, start: int):
+async def _tail(job: _Job, start: int, who: str = ""):
     """Stream a job's events from index `start`; a ping every 10 s keeps idle links open."""
     i = max(0, start)
+    try:
+        async for ev in _tail_events(job, i):
+            yield ev
+    except (asyncio.CancelledError, GeneratorExit):
+        if not job.done:
+            _jlog(f"job {job.id} viewer {who} dropped")
+        raise
+
+
+async def _tail_events(job: _Job, i: int):
     while True:
         while i < len(job.events):
             yield job.events[i]
@@ -696,21 +809,29 @@ def _stream(gen) -> StreamingResponse:
     )
 
 
+def _who(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
 @router.post("/api/agent/chat")
-async def agent_chat(req: AgentChatRequest):
+async def agent_chat(req: AgentChatRequest, request: Request):
     job = _Job(req.chat_id)
     _jobs[job.id] = job
     await job.add(_sse({"type": "job", "id": job.id}))  # event 0: lets the page reconnect
+    await asyncio.to_thread(_mark_job, job)
+    _jlog(f"job {job.id} start from {_who(request)}: chat {req.chat_id}, {len(req.messages)} messages")
     job.task = asyncio.create_task(_run_job(job, req))
-    return _stream(_tail(job, 0))
+    return _stream(_tail(job, 0, _who(request)))
 
 
 @router.get("/api/agent/jobs/{job_id}")
-async def agent_job(job_id: str, start: int = Query(0, alias="from")):
+async def agent_job(job_id: str, request: Request, start: int = Query(0, alias="from")):
     job = _jobs.get(job_id)
     if not job:
+        _jlog(f"job {job_id} rejoin from {_who(request)} failed: unknown (server restarted?)")
         raise HTTPException(status_code=404, detail="no such job")
-    return _stream(_tail(job, start))
+    _jlog(f"job {job_id} rejoin from {_who(request)} at event {start}/{len(job.events)}{' (finished)' if job.done else ''}")
+    return _stream(_tail(job, start, _who(request)))
 
 
 @router.post("/api/agent/jobs/{job_id}/stop")
@@ -800,7 +921,44 @@ async def put_chat(chat_id: str, request: Request):
     return {"ok": True, "updated": chat["updated"]}
 
 
+TRASH_DAYS = 30
+
+
 @router.delete("/api/agent/chats/{chat_id}")
 async def delete_chat(chat_id: str):
-    _chat_path(chat_id).unlink(missing_ok=True)
+    """Deleted chats go to data/agent_chats/trash for 30 days (a mistaken delete is recoverable)."""
+    p = _chat_path(chat_id)
+
+    def move():
+        trash = _chats_dir() / "trash"
+        trash.mkdir(exist_ok=True)
+        if p.exists():
+            p.replace(trash / f"{chat_id}-{time.strftime('%Y%m%d-%H%M%S')}.json")
+        cutoff = time.time() - TRASH_DAYS * 86400
+        for old in trash.glob("*.json"):
+            if old.stat().st_mtime < cutoff:
+                old.unlink(missing_ok=True)
+
+    await asyncio.to_thread(move)
+    return {"ok": True}
+
+
+@router.post("/api/agent/chats/{chat_id}/restore")
+async def restore_chat(chat_id: str):
+    """Bring the newest trashed copy of a chat back (the page's 되돌리기)."""
+    p = _chat_path(chat_id)
+
+    def back() -> bool:
+        trash = _chats_dir() / "trash"
+        copies = sorted(trash.glob(f"{chat_id}-*.json"), key=lambda f: f.stat().st_mtime) if trash.exists() else []
+        if not copies or p.exists():
+            return p.exists()
+        copies[-1].replace(p)
+        chat = json.loads(p.read_text(encoding="utf-8"))
+        chat["updated"] = time.time()  # so every open page picks it up again
+        p.write_text(json.dumps(chat, ensure_ascii=False), encoding="utf-8")
+        return True
+
+    if not await asyncio.to_thread(back):
+        raise HTTPException(status_code=404, detail="nothing to restore")
     return {"ok": True}
