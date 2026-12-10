@@ -473,7 +473,7 @@ class BrowserAgentManager:
             ctx.on("page", self._watch_page)
 
     async def devtools(self, kind: str, arg: str, *, mode: str, cdp_url: str) -> str:
-        """Read-only DevTools for the agent: kind is console, network or dom."""
+        """DevTools for the agent: kind is console, network, dom (read) or eval (runs JS)."""
         async with self._lock:
             try:
                 page = await self._ensure_page(mode, cdp_url)
@@ -576,6 +576,43 @@ class BrowserAgentManager:
                 if not info["count"]:
                     return f"{head}'{sel}'에 맞는 요소가 없습니다."
                 return (f"{head}'{sel}' 요소 {info['count']}개 (앞의 {len(info['items'])}개):\n" + "\n---\n".join(info["items"]))[:6000]
+            if kind == "eval":
+                # console: run JavaScript in the page (an expression, or statements with return)
+                code = (arg or "").strip()
+                if not code:
+                    return f"{head}실행할 자바스크립트가 없습니다."
+                mark = len(log["console"])
+                fmt = """const __fmt = (v) => {
+                  if (v === undefined) return 'undefined';
+                  if (typeof v === 'function') return v.toString();
+                  if (typeof Element !== 'undefined' && v instanceof Element) return v.outerHTML;
+                  try { const j = JSON.stringify(v, null, 2); return j === undefined ? String(v) : j; }
+                  catch (e) { return String(v); }
+                };"""
+                # the code is inlined (not new Function) so a page CSP without unsafe-eval
+                # does not block it; try it as an expression first, then as statements
+                wrappers = [
+                    f"async () => {{ {fmt} try {{ return {{ok: true, value: __fmt(await ({code}\n))}}; }} catch (e) {{ return {{ok: false, value: String(e && e.stack || e)}}; }} }}",
+                    f"async () => {{ {fmt} try {{ return {{ok: true, value: __fmt(await (async () => {{ {code}\n }})())}}; }} catch (e) {{ return {{ok: false, value: String(e && e.stack || e)}}; }} }}",
+                ]
+                result: dict[str, Any] = {}
+                err = ""
+                for w in wrappers:
+                    try:
+                        result = await page.evaluate(w)
+                        break
+                    except Exception as exc:
+                        err = str(exc)
+                        if "SyntaxError" not in err:
+                            break
+                if not result:
+                    return f"{head}실행 실패: {err[:1500]}"
+                await asyncio.sleep(0.2)
+                logs = [f"{typ}: {txt}" for _, typ, txt in list(log["console"])[mark:]][-30:]
+                out = f"{head}{'결과' if result.get('ok') else '오류'}:\n{result.get('value', '')}"
+                if logs:
+                    out += "\n[실행 중 콘솔]\n" + "\n".join(logs)
+                return out[:8000]
             return f"알 수 없는 개발자 도구: {kind}"
 
     async def screenshot_jpeg(self) -> Optional[dict[str, Any]]:

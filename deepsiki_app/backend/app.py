@@ -91,7 +91,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "persona_prompt": DEFAULT_PERSONA_PROMPT,
     "llm_mode": "local",  # "local" | "api"
     "local_llm_url": "http://127.0.0.1:8080/v1",
-    "local_llm_model": "gemma-4-E4B-it-Q4_K_M",
+    "local_llm_model": "Qwen4-35B-A3B-Heretic-v2-IQ4_XS",
     "api_llm_url": "https://api.deepseek.com/v1",
     "api_llm_model": "deepseek-flash",
     # deepseek-flash reasons before answering (low/high/max). Measured 2026-12-09 on the real
@@ -1648,7 +1648,7 @@ async def _call_llm_oneshot(
 ) -> str:
     if _is_local_llm(cfg):
         base_url = str(cfg.get("local_llm_url") or "http://127.0.0.1:8080/v1").rstrip("/")
-        model_id = str(cfg.get("local_llm_model") or "gemma-4-E4B-it-Q4_K_M")
+        model_id = str(cfg.get("local_llm_model") or "Qwen4-35B-A3B-Heretic-v2-IQ4_XS")
         api_key = "local-no-key"
     else:
         base_url = str(cfg.get("api_llm_url") or "https://api.deepseek.com/v1").rstrip("/")
@@ -1790,8 +1790,8 @@ async def _execute_llm_tool(
         except asyncio.TimeoutError:
             return "브라우저 작업 시간이 초과되었습니다."
 
-    if n in ("devtools_console", "devtools_network", "devtools_dom"):
-        # read-only DevTools on the page the browser agent works on (agent mode)
+    if n in ("devtools_console", "devtools_network", "devtools_dom", "devtools_eval"):
+        # DevTools on the page the browser agent works on (agent mode); eval runs JS
         if not bool(cfg.get("browser_agent_enabled", True)):
             return "브라우저 에이전트 설정이 꺼져 있습니다."
         mode = str(cfg.get("browser_agent_mode") or "dedicated").lower()
@@ -2162,7 +2162,7 @@ def _build_llm_request(
 
     if _is_local_llm(cfg):
         base_url = str(cfg.get("local_llm_url") or "http://127.0.0.1:8080/v1").rstrip("/")
-        model_id = str(cfg.get("local_llm_model") or "gemma-4-E4B-it-Q4_K_M")
+        model_id = str(cfg.get("local_llm_model") or "Qwen4-35B-A3B-Heretic-v2-IQ4_XS")
         api_key = "local-no-key"
     else:
         base_url = str(cfg.get("api_llm_url") or "https://api.deepseek.com/v1").rstrip("/")

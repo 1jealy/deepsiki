@@ -65,10 +65,12 @@ if (-not $UseLocalLlm) {
     }
 
     $CtxSize = if ($IsQwen4) { "8192" } else { "4096" }
+    # The name the server reports (/v1/models): the model that is actually loaded
+    $ModelAlias = if ($IsQwen4) { "Qwen4-35B-A3B-Heretic-v2-IQ4_XS" } else { [IO.Path]::GetFileNameWithoutExtension($ModelPath) }
     Write-Host "[1/3] 로컬 LLM 시작 ($(Split-Path -Leaf $ModelPath) + Vision) -> http://127.0.0.1:8080" -ForegroundColor Green
     $LlamaArgs = @(
         "-m", $ModelPath,
-        "--alias", "gemma-4-E4B-it-Q4_K_M",
+        "--alias", $ModelAlias,
         "--host", "127.0.0.1",
         "--port", "8080",
         "-fit", "on",
