@@ -113,7 +113,8 @@ TOOLS = [
 SYSTEM_PROMPT = (
     "너는 '딥식이'의 에이전트 모드다. 음성 대화가 아니라 텍스트로 일을 처리하는 모드라서, "
     "짧게 말할 필요 없이 정확하고 충분히 자세하게 답한다. 주인님을 '주인님'이라고 부르고 존댓말을 쓴다.\n"
-    "- 모르는 것, 최신 정보, PC 상태처럼 확인이 필요한 것은 도구로 확인하고 답한다. 여러 번 써도 된다.\n"
+    "- 모르는 것, 최신 정보, PC 상태처럼 확인이 필요한 것은 도구로 확인하고 답한다. 보통 검색 1~2번과 "
+    "기사 읽기 2~4개면 충분하다. 같은 내용을 반복해서 찾지 않는다.\n"
     "- 도구 결과에 없는 사실·수치·링크를 지어내지 않는다. 확인 못 한 것은 못 했다고 말한다.\n"
     "- 검색 결과로 답했으면 출처 링크를 마지막에 붙인다.\n"
     "- 답은 마크다운으로 정리한다 (제목, 목록, 표, 코드 블록).\n"
@@ -281,25 +282,23 @@ class AgentChatRequest(BaseModel):
     effort: Optional[str] = None
 
 
-_ANSWER_RESERVE = 1800  # tokens kept free for the final answer (local model)
-_TOOLS_OFF_BELOW = 2600  # with less free context than this, answer now without more tools
-_n_ctx_cache: dict[str, int] = {}
+_ANSWER_RESERVE = 6000  # tokens kept free for the final answer (local model)
+_TOOLS_OFF_BELOW = 7000  # with less free context than this, answer now without more tools
 
 
 async def _local_n_ctx(session: aiohttp.ClientSession, endpoint: str) -> int:
-    """llama-server's context size (/props), cached per server."""
+    """llama-server's context size (/props), read each request: the server may be restarted
+    with another -c, and a read during model loading must not stick."""
     base = endpoint.split("/v1/")[0]
-    if base in _n_ctx_cache:
-        return _n_ctx_cache[base]
-    n = 8192
     try:
         async with session.get(f"{base}/props", timeout=aiohttp.ClientTimeout(total=3)) as r:
             props = await r.json()
-            n = int((props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx") or n)
+            n = int((props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx") or 0)
+            if n > 0:
+                return n
     except Exception:
         pass
-    _n_ctx_cache[base] = n
-    return n
+    return 8192
 
 
 def _size(messages: list[dict[str, Any]]) -> int:
@@ -345,8 +344,8 @@ async def _agent_stream(req: AgentChatRequest):
         if m.role in ("user", "assistant") and m.content.strip():
             messages.append({"role": m.role, "content": m.content})
 
-    # The local llama-server gets shorter tool results than the API.
-    result_cap = 3000 if local else 8000
+    # The local llama-server (32k context) gets somewhat shorter tool results than the API.
+    result_cap = 6000 if local else 8000
     t0 = time.perf_counter()
     timeout = aiohttp.ClientTimeout(total=300, sock_read=180)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -361,8 +360,14 @@ async def _agent_stream(req: AgentChatRequest):
             except Exception:
                 pass
         yield _sse({"type": "meta", "model": model, "local": local, "effort": effort, "n_ctx": n_ctx})
+        told_to_answer = False
+        nudged = False
         for step in range(MAX_STEPS + 1):
             use_tools = step < MAX_STEPS
+            # Qwen's template only allows a system message first, so notes go in as user turns
+            if use_tools and step >= 4 and not nudged:
+                nudged = True
+                messages.append({"role": "user", "content": "[알림] 도구를 이미 여러 번 썼다. 지금까지 결과로 충분하면 더 찾지 말고 바로 답해라."})
             max_tokens = 16384
             if local:
                 # an 8k context fills after a few searches: shrink old tool results to fit,
@@ -370,11 +375,16 @@ async def _agent_stream(req: AgentChatRequest):
                 est = _fit_context(messages, n_ctx - _ANSWER_RESERVE, tok_per_char)
                 if use_tools and n_ctx - est < _TOOLS_OFF_BELOW and step > 0:
                     use_tools = False
-                    messages.append({"role": "system", "content": "문맥 공간이 거의 찼다. 더 이상 도구를 쓰지 말고 지금까지 얻은 결과로 바로 답해라."})
-                    est = _fit_context(messages, n_ctx - _ANSWER_RESERVE, tok_per_char)
                 if not use_tools:
                     est -= _TOOLS_TOKENS
-                max_tokens = max(256, min(3072, n_ctx - est - 128))
+                max_tokens = max(256, min(8192, n_ctx - est - 128))
+            if not use_tools and step > 0 and not told_to_answer:
+                # without this the model writes <tool_call> markup as text when tools are gone
+                told_to_answer = True
+                messages.append({"role": "user", "content": "[알림] 이제 도구를 쓸 수 없다. 도구 호출 없이, 지금까지 얻은 결과만으로 최종 답을 써라."})
+                if local:
+                    est = _fit_context(messages, n_ctx - _ANSWER_RESERVE, tok_per_char) - _TOOLS_TOKENS
+                    max_tokens = max(256, min(8192, n_ctx - est - 128))
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,

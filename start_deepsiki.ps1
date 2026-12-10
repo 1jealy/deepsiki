@@ -64,7 +64,9 @@ if (-not $UseLocalLlm) {
         $MmprojPath = $GemmaMmproj
     }
 
-    $CtxSize = if ($IsQwen4) { "8192" } else { "4096" }
+    # Qwen4 keeps a KV cache on only a few of its layers: 8k -> 32k costs ~260MB VRAM (5.35 -> 5.6GB)
+    # at the same ~20 tok/s; a 27.5k-token prompt runs at ~140 tok/s (measured 2026-12-10)
+    $CtxSize = if ($IsQwen4) { "32768" } else { "4096" }
     # The name the server reports (/v1/models): the model that is actually loaded
     $ModelAlias = if ($IsQwen4) { "Qwen4-35B-A3B-Heretic-v2-IQ4_XS" } else { [IO.Path]::GetFileNameWithoutExtension($ModelPath) }
     Write-Host "[1/3] 로컬 LLM 시작 ($(Split-Path -Leaf $ModelPath) + Vision) -> http://127.0.0.1:8080" -ForegroundColor Green
