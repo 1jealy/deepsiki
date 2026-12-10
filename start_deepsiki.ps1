@@ -24,12 +24,12 @@ try {
 } catch {}
 $UseLocalLlm = ($LlmMode -ne "api")
 
-# 1. Start Local LLM (Gemma 4 E4B) if not already healthy
+# 1. Start Local LLM if not already healthy
 $LlamaProc = $null
 if (-not $UseLocalLlm) {
     Write-Host "[1/3] API 모드 -> 로컬 LLM 생략" -ForegroundColor DarkGreen
 } elseif (Test-Health "http://127.0.0.1:8080/health") {
-    Write-Host "[1/3] 로컬 LLM (Gemma 4 E4B) 이미 실행 중 -> 재사용" -ForegroundColor DarkGreen
+    Write-Host "[1/3] 로컬 LLM 이미 실행 중 -> 재사용" -ForegroundColor DarkGreen
 } else {
     $LlamaExe = "$Root\tools\llama.cpp\llama-server.exe"
     $Qwen4Dir = "$Root\models\qwen4"
