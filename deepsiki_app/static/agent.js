@@ -3,7 +3,7 @@
 (() => {
   const STORE = "deepsiki_agent_chats_v1";
   const TOOL_NAMES = {
-    web_search: "웹 검색", fetch_url: "페이지 읽기", browser_read: "브라우저 읽기",
+    web_search: "웹 검색", news_search: "뉴스 검색", fetch_url: "페이지 읽기", browser_read: "브라우저 읽기",
     browser_goal: "브라우저 조작", youtube_play: "유튜브", launch_app: "앱 실행",
     sys_status: "PC 상태", git_status: "Git 상태", clipboard_read: "클립보드",
     media: "미디어", timer: "타이머", terminal_watch: "터미널 감시",
@@ -12,6 +12,37 @@
   const $ = (id) => document.getElementById(id);
   const thread = $("thread"), log = $("log"), input = $("input"), sendBtn = $("send");
   const chatList = $("chat-list"), effortSel = $("effort"), modelLabel = $("model-label");
+  const speedEl = $("speed"), shell = $("shell"), screenToggle = $("screen-toggle");
+  const screenImg = $("screen-img"), screenMeta = $("screen-meta"), screenEmpty = $("screen-empty"), screenState = $("screen-state");
+
+  // ---------- work screen (live view of the browser the agent drives) ----------
+  let screenUserClosed = false;
+  function setScreenOpen(open) {
+    shell.classList.toggle("with-screen", open);
+    screenToggle.setAttribute("aria-pressed", String(open));
+  }
+  function showScreen(ev) {
+    screenImg.src = ev.image;
+    screenImg.hidden = false;
+    screenEmpty.hidden = true;
+    screenMeta.innerHTML = "";
+    const a = document.createElement("a");
+    a.href = ev.url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    a.textContent = ev.title || ev.url;
+    screenMeta.append(a);
+    if (!screenUserClosed) setScreenOpen(true);
+  }
+  function setScreenLive(live) {
+    screenState.textContent = live ? "작업 중" : "";
+    screenState.classList.toggle("live", live);
+  }
+  function showSpeed(ev) {
+    speedEl.textContent = `${ev.tps.toFixed(1)} tok/s`;
+    speedEl.title = `생성 속도: 초당 ${ev.tps.toFixed(1)} 토큰 (${ev.tokens} 토큰${ev.final ? "" : ", 진행 중"})`;
+    speedEl.classList.toggle("live", !ev.final);
+  }
 
   let chats = load();
   let current = chats[0] ? chats[0].id : null;
@@ -101,7 +132,7 @@
     for (const s of steps || []) {
       if (s.type === "thinking") {
         const d = el("details", "think");
-        d.append(el("summary", "", `생각 ${s.seconds ? `· ${s.seconds}초` : ""}`), el("div", "inner"));
+        d.append(el("summary", "", `생각 ${s.seconds ? `${s.seconds}초` : ""}`), el("div", "inner"));
         d.querySelector(".inner").textContent = s.text;
         container.append(d);
       } else if (s.type === "tool") {
@@ -143,6 +174,7 @@
       t.textContent = c.title || "새 대화";
       const del = el("button", "", "✕");
       del.title = "삭제";
+      del.setAttribute("aria-label", "대화 삭제");
       del.onclick = (e) => {
         e.stopPropagation();
         chats = chats.filter((x) => x.id !== c.id);
@@ -187,6 +219,7 @@
     controller = new AbortController();
     sendBtn.textContent = "중지";
     sendBtn.classList.add("stop");
+    sendBtn.disabled = false;
     try {
       const res = await fetch("/api/agent/chat", {
         method: "POST",
@@ -211,7 +244,7 @@
           if (!line.startsWith("data:")) continue;
           const ev = JSON.parse(line.slice(5));
           if (ev.type === "meta") {
-            modelLabel.textContent = `${ev.local ? "로컬" : "API"} · ${ev.model}`;
+            modelLabel.textContent = `${ev.local ? "로컬" : "API"}: ${ev.model}`;
           } else if (ev.type === "thinking") {
             if (!think) {
               think = { type: "thinking", text: "" };
@@ -233,7 +266,7 @@
               think.el.open = false;
               const sum = think.el.querySelector("summary");
               sum.className = "";
-              sum.textContent = `생각 · ${think.seconds}초`;
+              sum.textContent = `생각 ${think.seconds}초`;
               delete think.el;
               think = null;
             }
@@ -250,7 +283,17 @@
               // text written before a tool call is a preface; keep it but start the answer fresh
               if (reply.content.trim()) { reply.content += "\n\n"; }
             }
+          } else if (ev.type === "speed") {
+            showSpeed(ev);
+            if (ev.final) {
+              reply.speeds = reply.speeds || [];
+              reply.speeds.push(ev.tps);
+            }
+          } else if (ev.type === "screen") {
+            setScreenLive(true);
+            showScreen(ev);
           } else if (ev.type === "tool_result") {
+            setScreenLive(false);
             const t = toolEls[ev.id];
             if (t) {
               t.step.result = ev.text;
@@ -262,7 +305,8 @@
             w.append(el("div", "error", esc(ev.text)));
           } else if (ev.type === "done") {
             const tools = reply.steps.filter((s) => s.type === "tool").length;
-            reply.stat = `${ev.seconds}초${tools ? ` · 도구 ${tools}번` : ""}`;
+            const sp = reply.speeds && reply.speeds.length ? Math.max(...reply.speeds) : 0;
+            reply.stat = `${ev.seconds}초${tools ? `, 도구 ${tools}번` : ""}${sp ? `, ${sp.toFixed(1)} tok/s` : ""}`;
             w.append(el("div", "stat", esc(reply.stat)));
           }
           scroll();
@@ -279,15 +323,22 @@
       controller = null;
       sendBtn.textContent = "보내기";
       sendBtn.classList.remove("stop");
+      speedEl.classList.remove("live");
+      setScreenLive(false);
+      syncSend();
       save();
       renderThread();
       input.focus();
     }
   }
 
+  function syncSend() {
+    sendBtn.disabled = !controller && !input.value.trim();
+  }
   function autosize() {
     input.style.height = "auto";
     input.style.height = Math.min(input.scrollHeight, 200) + "px";
+    syncSend();
   }
 
   input.addEventListener("input", autosize);
@@ -299,10 +350,17 @@
   });
   sendBtn.addEventListener("click", send);
   $("new-chat").addEventListener("click", newChat);
+  screenToggle.addEventListener("click", () => {
+    const open = !shell.classList.contains("with-screen");
+    screenUserClosed = !open;
+    setScreenOpen(open);
+  });
+  $("screen-close").addEventListener("click", () => { screenUserClosed = true; setScreenOpen(false); });
   effortSel.value = localStorage.getItem("deepsiki_agent_effort") || "high";
   effortSel.addEventListener("change", () => localStorage.setItem("deepsiki_agent_effort", effortSel.value));
 
   renderList();
   renderThread();
+  syncSend();
   input.focus();
 })();

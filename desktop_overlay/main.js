@@ -136,12 +136,12 @@ function openAgentWindow() {
     return;
   }
   agentWindow = new BrowserWindow({
-    width: 1100,
+    width: 1360,
     height: 820,
     minWidth: 520,
     minHeight: 420,
     title: "딥식이 에이전트",
-    backgroundColor: "#0b1120",
+    backgroundColor: "#111214",
     autoHideMenuBar: true,
     webPreferences: { contextIsolation: true, nodeIntegration: false },
   });

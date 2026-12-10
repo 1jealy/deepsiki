@@ -406,6 +406,22 @@ class BrowserAgentManager:
             pass
         return self._page
 
+    async def screenshot_jpeg(self) -> Optional[dict[str, Any]]:
+        """The page the agent is working on, as a small JPEG (agent mode's live view).
+
+        Never opens or connects a browser: returns None until a browser tool has run.
+        """
+        page = self._page
+        if page is None:
+            return None
+        try:
+            if page.is_closed():
+                return None
+            img = await page.screenshot(type="jpeg", quality=55, timeout=4000)
+            return {"jpeg": img, "url": page.url or "", "title": (await page.title())[:80]}
+        except Exception:
+            return None
+
     async def _snapshot(self, page) -> dict[str, Any]:
         try:
             return await page.evaluate(_DOM_SNAPSHOT_JS)

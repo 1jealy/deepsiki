@@ -10,6 +10,8 @@ OpenAI function-calling format. app.py wires it up with init(...) and include_ro
 """
 from __future__ import annotations
 
+import asyncio
+import base64
 import html
 import json
 import re
@@ -36,6 +38,7 @@ def init(
     execute_tool: Callable[[str, str, dict[str, Any], bool], Awaitable[str]],
     time_note: Callable[[], str],
     static_dir: Any,
+    screenshot: Optional[Callable[[], Awaitable[Optional[dict[str, Any]]]]] = None,
 ) -> None:
     _deps.update(
         load_settings=load_settings,
@@ -43,7 +46,28 @@ def init(
         execute_tool=execute_tool,
         time_note=time_note,
         static_dir=static_dir,
+        screenshot=screenshot,
     )
+
+
+# Tools that work in the browser: the page shows a live view of it while they run.
+SCREEN_TOOLS = {"browser_read", "browser_goal", "youtube_play", "launch_app"}
+
+
+async def _screen_event(tool: str) -> Optional[dict[str, Any]]:
+    grab = _deps.get("screenshot")
+    if grab is None:
+        return None
+    shot = await grab()
+    if not shot:
+        return None
+    return {
+        "type": "screen",
+        "tool": tool,
+        "url": shot.get("url", ""),
+        "title": shot.get("title", ""),
+        "image": "data:image/jpeg;base64," + base64.b64encode(shot["jpeg"]).decode("ascii"),
+    }
 
 
 def _fn(name: str, desc: str, arg_desc: str, required: bool = True) -> dict[str, Any]:
@@ -62,8 +86,9 @@ def _fn(name: str, desc: str, arg_desc: str, required: bool = True) -> dict[str,
 
 
 TOOLS = [
-    _fn("web_search", "웹 검색. 최신 정보·사실 확인이 필요할 때.", "검색어"),
-    _fn("fetch_url", "웹 페이지 본문 텍스트를 가져온다. 검색 결과의 링크를 자세히 읽을 때.", "http(s) URL"),
+    _fn("web_search", "웹 검색. 결과 8개를 제목, 링크, 요약으로 준다. 요약만으로 부족하면 fetch_url로 링크를 읽는다.", "검색어"),
+    _fn("news_search", "뉴스 검색. 날짜·언론사·링크가 붙은 최신 기사 8개. 최근 소식, 이번 주 일, 사건에 쓴다.", "검색어"),
+    _fn("fetch_url", "링크의 기사·문서 본문만 뽑아 읽는다 (메뉴·광고 제외). 검색 결과를 자세히 확인할 때.", "http(s) URL"),
     _fn("browser_read", "주인님 브라우저에 지금 열린 페이지를 읽고 요약한다.", "무엇을 볼지 (비워도 됨)", False),
     _fn("browser_goal", "주인님 브라우저에서 URL을 열거나 클릭·입력 같은 작업을 한다.", "URL 또는 할 일"),
     _fn("youtube_play", "유튜브에서 검색해 첫 영상을 재생한다.", "검색어"),
@@ -103,24 +128,92 @@ def _target(cfg: dict[str, Any]) -> tuple[str, dict[str, str], str, bool]:
     return f"{base}/chat/completions", headers, model, local
 
 
+_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
+
+
+def _search_sync(query: str, news: bool) -> str:
+    """DuckDuckGo search for the agent: more results than the voice chat, with links."""
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        return "검색 모듈(ddgs)이 없습니다."
+    try:
+        with DDGS() as d:
+            if news:
+                rows = list(d.news(query, region="kr-kr", max_results=8))
+            else:
+                rows = list(d.text(query, region="kr-kr", max_results=8))
+    except Exception as exc:
+        return f"'{query}' 검색 실패: {exc}"
+    if not rows:
+        return f"'{query}' 검색 결과가 없습니다. 검색어를 바꿔 보세요."
+    lines = []
+    for i, r in enumerate(rows, 1):
+        title = str(r.get("title") or "").strip()
+        url = str(r.get("href") or r.get("url") or "").strip()
+        body = re.sub(r"\s+", " ", str(r.get("body") or "")).strip()[:320]
+        meta = ""
+        if news:
+            date = str(r.get("date") or "")[:16].replace("T", " ")
+            meta = " (" + ", ".join(x for x in (str(r.get("source") or ""), date) if x) + ")"
+        lines.append(f"{i}. {title}{meta}\n   {url}\n   {body}")
+    kind = "뉴스" if news else "웹"
+    return f"[{kind} 검색: {query}]\n" + "\n".join(lines)
+
+
+def _extract_article(raw_html: str, url: str) -> str:
+    """Main text of a page (article, docs) without menus and ads, via trafilatura."""
+    try:
+        import trafilatura
+    except ImportError:
+        return ""
+    try:
+        text = trafilatura.extract(
+            raw_html, url=url, output_format="markdown", include_tables=True,
+            include_comments=False, include_links=False, favor_recall=True,
+        ) or ""
+        meta = trafilatura.extract_metadata(raw_html, default_url=url)
+    except Exception:
+        return ""
+    if not text.strip():
+        return ""
+    head = []
+    if meta is not None:
+        if meta.title:
+            head.append(f"제목: {meta.title}")
+        info = ", ".join(x for x in (meta.sitename, meta.author, meta.date) if x)
+        if info:
+            head.append(f"출처: {info}")
+    return "\n".join(head + ["", text.strip()])
+
+
 async def _fetch_url(url: str) -> str:
-    if not re.match(r"^https?://", url.strip(), re.I):
+    url = url.strip().strip("<>\"'")
+    if not re.match(r"^https?://", url, re.I):
         return "http(s) 주소만 읽을 수 있습니다."
     try:
         timeout = aiohttp.ClientTimeout(total=20)
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        headers = {"User-Agent": _UA, "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8"}
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.get(url.strip(), allow_redirects=True) as r:
+            async with session.get(url, allow_redirects=True) as r:
                 if r.status != 200:
-                    return f"페이지를 읽지 못했습니다 (HTTP {r.status})."
-                raw = await r.content.read(2_000_000)
+                    return f"페이지를 읽지 못했습니다 (HTTP {r.status}). 다른 링크를 읽어 보세요."
+                ctype = r.headers.get("Content-Type", "")
+                if "html" not in ctype and "text" not in ctype:
+                    return f"HTML 페이지가 아닙니다 ({ctype or '알 수 없는 형식'})."
+                raw = await r.content.read(3_000_000)
                 text = raw.decode(r.charset or "utf-8", "replace")
+                final_url = str(r.url)
     except Exception as exc:
         return f"페이지를 읽지 못했습니다: {exc}"
-    text = re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", text)
+    article = await asyncio.to_thread(_extract_article, text, final_url)
+    if article:
+        return article[:8000]
+    # fallback: every visible text, when the page has no article shape
+    text = re.sub(r"(?is)<(script|style|noscript|svg|head|nav|header|footer|aside)[^>]*>.*?</\1>", " ", text)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", html.unescape(text)).strip()
-    return text[:6000] or "본문 텍스트가 없습니다."
+    return ("(본문 추출 실패, 페이지 전체 글자)\n" + text[:6000]) if text else "본문 텍스트가 없습니다."
 
 
 async def _run_tool(name: str, args_json: str, cfg: dict[str, Any]) -> str:
@@ -131,6 +224,10 @@ async def _run_tool(name: str, args_json: str, cfg: dict[str, Any]) -> str:
         arg = args_json or ""
     if name == "fetch_url":
         return await _fetch_url(arg)
+    if name in ("web_search", "news_search"):
+        if not bool(cfg.get("web_search_enabled", True)):
+            return "웹 검색 설정이 꺼져 있습니다."
+        return await asyncio.to_thread(_search_sync, arg, name == "news_search")
     if name not in {t["function"]["name"] for t in TOOLS}:
         return f"알 수 없는 도구: {name}"
     try:
@@ -181,6 +278,7 @@ async def _agent_stream(req: AgentChatRequest):
                 "max_tokens": 3072 if local else 16384,
                 "temperature": 0.6,
             }
+            payload["stream_options"] = {"include_usage": True}
             if step < MAX_STEPS:
                 payload["tools"] = TOOLS
             if local:
@@ -194,6 +292,11 @@ async def _agent_stream(req: AgentChatRequest):
                     payload["reasoning_effort"] = effort
             reasoning, content = "", ""
             calls: dict[int, dict[str, str]] = {}
+            # tokens per second: one streamed delta is about one token; the server's own
+            # count (usage / llama.cpp timings) replaces the estimate at the end of the step
+            n_tok, t_first, t_last_emit = 0, 0.0, 0.0
+            final_tps: Optional[float] = None
+            final_tokens: Optional[int] = None
             try:
                 async with session.post(endpoint, json=payload, headers=headers) as resp:
                     if resp.status != 200:
@@ -211,6 +314,22 @@ async def _agent_stream(req: AgentChatRequest):
                             chunk = json.loads(data)
                         except Exception:
                             continue
+                        timings = chunk.get("timings") or {}
+                        if timings.get("predicted_per_second"):
+                            final_tps = float(timings["predicted_per_second"])
+                            final_tokens = int(timings.get("predicted_n") or 0) or None
+                        usage = chunk.get("usage") or {}
+                        if usage.get("completion_tokens"):
+                            final_tokens = int(usage["completion_tokens"])
+                        if chunk.get("choices"):
+                            now = time.perf_counter()
+                            if not t_first:
+                                t_first = now
+                            n_tok += 1
+                            # skip the first instants: a few tokens over ~0s reads as thousands tok/s
+                            if now - t_last_emit > 0.5 and n_tok >= 4 and now - t_first >= 0.3:
+                                t_last_emit = now
+                                yield _sse({"type": "speed", "tps": round(n_tok / (now - t_first), 1), "tokens": n_tok, "final": False})
                         for ch in chunk.get("choices") or []:
                             d = ch.get("delta") or {}
                             r = d.get("reasoning_content") or d.get("reasoning")
@@ -229,6 +348,12 @@ async def _agent_stream(req: AgentChatRequest):
             except Exception as exc:
                 yield _sse({"type": "error", "text": f"LLM 연결 오류: {exc}"})
                 return
+
+            if t_first:
+                gen_s = max(time.perf_counter() - t_first, 1e-3)
+                tokens = final_tokens or n_tok
+                tps = final_tps if final_tps else tokens / gen_s
+                yield _sse({"type": "speed", "tps": round(tps, 1), "tokens": tokens, "final": True})
 
             if not calls:
                 yield _sse({"type": "done", "seconds": round(time.perf_counter() - t0, 1), "steps": step})
@@ -253,7 +378,17 @@ async def _agent_stream(req: AgentChatRequest):
             for tc in assistant["tool_calls"]:
                 name, args = tc["function"]["name"], tc["function"]["arguments"]
                 yield _sse({"type": "tool_call", "id": tc["id"], "name": name, "args": args})
-                result = await _run_tool(name, args, cfg)
+                if name in SCREEN_TOOLS:
+                    # live view: grab the agent's browser page every 1.5s while the tool works
+                    task = asyncio.create_task(_run_tool(name, args, cfg))
+                    while not task.done():
+                        await asyncio.wait({task}, timeout=1.5)
+                        ev = await _screen_event(name)
+                        if ev:
+                            yield _sse(ev)
+                    result = task.result()
+                else:
+                    result = await _run_tool(name, args, cfg)
                 yield _sse({"type": "tool_result", "id": tc["id"], "name": name, "text": result[:3000]})
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result[:result_cap]})
     yield _sse({"type": "done", "seconds": round(time.perf_counter() - t0, 1), "steps": MAX_STEPS})
