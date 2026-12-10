@@ -126,6 +126,10 @@ TOOLS = [
     _fn("clipboard_read", "주인님 클립보드의 텍스트를 읽는다.", "비워도 됨", False),
     _fn("media", "볼륨·재생 제어.", "up, down, mute, play_pause, next, prev 중 하나"),
     _fn("timer", "타이머를 건다. 시간이 되면 딥식이가 말로 알린다.", "예: '10분 라면'"),
+    _fn("terminal_run", "이 PC(Windows)의 PowerShell에서 명령을 실행하고 출력을 돌려준다. 실행 전에 사용자가 화면에서 승인하고, "
+        "거절되면 다른 방법을 찾는다. 파일·폴더 확인, 프로세스, git, 설치·설정 확인 등에 쓴다. 2분 안에 끝나는 "
+        "비대화형 명령만 쓰고, 지우거나 바꾸는 명령은 사용자가 원할 때만 쓴다.",
+        "PowerShell 명령. 예: 'Get-ChildItem ~/Desktop', 'git -C C:/repo log -5 --oneline'"),
     _fn("terminal_watch", "터미널·로그·프로세스 감시를 시작/중지/조회한다.", "예: 'status', 'log auto', 'stop all'"),
 ]
 
@@ -354,10 +358,162 @@ def _fit_context(messages: list[dict[str, Any]], budget_tokens: int, tok_per_cha
 _TOOLS_TOKENS = 1500
 
 
+# How much earlier conversation goes with each question (JSON characters). Local: ~16k of the
+# agent's 32k tokens, leaving room for this turn's tool results and the answer.
+_HISTORY_CHARS_LOCAL = 26_000
+_HISTORY_CHARS_API = 300_000
+
+
+def _history(msgs: list["AgentMessage"], budget_chars: int) -> list[dict[str, Any]]:
+    """The conversation to send, trimmed so the cached prompt stays reusable.
+
+    It used to be the last 40 messages: past 40, every new message shifted the start of the
+    prompt, so llama-server re-read the whole conversation each turn (~9k tokens, a minute+).
+    Now the whole thread goes while it fits. When it does not, it is cut at fixed points, the
+    first question after every half-budget of text counted from the start of the conversation:
+    those points never move as the chat grows, so the start stays put until another half-budget
+    of new text has piled up (several turns), and only then is the conversation read anew.
+    """
+    hist = [{"role": m.role, "content": m.content} for m in msgs
+            if m.role in ("user", "assistant") and m.content.strip()]
+    sizes = [len(json.dumps(m, ensure_ascii=False)) + 2 for m in hist]
+    total = sum(sizes)
+    start = 0
+    if total > budget_chars:
+        page = budget_chars // 2
+        done, mark = 0, page
+        cuts = []
+        for i, sz in enumerate(sizes):
+            if done >= mark and hist[i]["role"] == "user":
+                cuts.append((i, done))
+                mark = done + page
+            done += sz
+        for i, before in cuts:  # the earliest fixed point that leaves a fitting conversation
+            start = i
+            if total - before <= budget_chars:
+                break
+    kept = hist[start:]
+    while len(kept) > 1 and kept[0]["role"] != "user":  # start on a question
+        kept = kept[1:]
+    return kept
+
+
 def _now_note() -> str:
     t = time.localtime()
     days = "월화수목금토일"
     return f"[지금: {t.tm_year}년 {t.tm_mon}월 {t.tm_mday}일 {days[t.tm_wday]}요일 {t.tm_hour}시 {t.tm_min}분]"
+
+
+# ---------------------------------------------------------------------------
+# terminal_run: PowerShell on this PC, after the user approves it on the agent page
+# ---------------------------------------------------------------------------
+TERMINAL_TIMEOUT = 120
+_approvals: dict[str, "asyncio.Future[str]"] = {}
+_always_allowed: set[str] = set()  # chat ids where the user chose "allow every command" (until restart)
+
+
+async def _terminal(call_id: str, args_json: str, chat_id: Optional[str]):
+    """Yields ("ev", event) for the page and finally ("result", text) for the model."""
+    try:
+        args = json.loads(args_json or "{}")
+        cmd = str(args.get("arg", "")) if isinstance(args, dict) else str(args)
+    except Exception:
+        cmd = args_json or ""
+    cmd = cmd.strip()
+    if not cmd:
+        yield ("result", "명령이 비어 있습니다.")
+        return
+    if not (chat_id and chat_id in _always_allowed):
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        _approvals[call_id] = fut
+        yield ("ev", {"type": "approval", "id": call_id, "command": cmd})
+        try:
+            decision = await asyncio.wait_for(fut, 600)
+        except asyncio.TimeoutError:
+            decision = "timeout"
+        finally:
+            _approvals.pop(call_id, None)
+        yield ("ev", {"type": "approval_result", "id": call_id, "decision": decision})
+        if decision == "always" and chat_id:
+            _always_allowed.add(chat_id)
+        if decision not in ("allow", "always"):
+            why = "10분 동안 승인이 없어" if decision == "timeout" else "사용자가 거절해서"
+            yield ("result", f"{why} 명령을 실행하지 않았습니다: {cmd}")
+            return
+
+    import os, subprocess, threading, codecs
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue = asyncio.Queue()
+    holder: dict[str, Any] = {}
+    prefix = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; "
+              "$ProgressPreference='SilentlyContinue'; ")
+
+    def work() -> None:
+        try:
+            proc = subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                 "-Command", prefix + cmd + "\n; if ($LASTEXITCODE) { exit $LASTEXITCODE }"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                cwd=os.path.expanduser("~"), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            holder["proc"] = proc
+            dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            for line in iter(proc.stdout.readline, b""):
+                loop.call_soon_threadsafe(q.put_nowait, dec.decode(line).replace("\r\n", "\n"))
+            loop.call_soon_threadsafe(q.put_nowait, ("exit", proc.wait()))
+        except Exception as e:
+            loop.call_soon_threadsafe(q.put_nowait, ("exit", f"실행 실패: {e}"))
+
+    threading.Thread(target=work, daemon=True).start()
+    out: list[str] = []
+    code: Any = None
+    deadline = time.monotonic() + TERMINAL_TIMEOUT
+    try:
+        while code is None:
+            try:
+                item = await asyncio.wait_for(q.get(), max(0.1, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                p = holder.get("proc")
+                if p:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+                code = f"{TERMINAL_TIMEOUT}초가 넘어 중지됨"
+                break
+            batch = [item]
+            while not q.empty():  # one page update per burst of lines
+                batch.append(q.get_nowait())
+            text = ""
+            for it in batch:
+                if isinstance(it, tuple):
+                    code = it[1]
+                else:
+                    text += it
+            if text:
+                out.append(text)
+                yield ("ev", {"type": "terminal_output", "id": call_id, "text": text})
+    finally:
+        p = holder.get("proc")
+        if p and p.poll() is None:  # the answer was stopped mid-command
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+    full = "".join(out).rstrip()
+    if len(full) > 5000:
+        full = full[:1500] + f"\n…(중간 {len(full) - 4500}자 생략)…\n" + full[-3000:]
+    tail = f"[종료 코드 {code}]" if isinstance(code, int) else f"[{code}]"
+    yield ("result", f"$ {cmd}\n{full or '(출력 없음)'}\n{tail}")
+
+
+class ApprovalRequest(BaseModel):
+    decision: str  # allow | always | deny
+
+
+@router.post("/api/agent/approve/{call_id}")
+async def agent_approve(call_id: str, body: ApprovalRequest, request: Request):
+    fut = _approvals.get(call_id)
+    if not fut or fut.done():
+        raise HTTPException(404, "이미 처리됐거나 없는 요청입니다.")
+    if body.decision not in ("allow", "always", "deny"):
+        raise HTTPException(400, "decision")
+    fut.set_result(body.decision)
+    _jlog(f"terminal {call_id} {body.decision} from {_who(request)}")
+    return {"ok": True}
 
 
 def _sse(obj: dict[str, Any]) -> str:
@@ -376,9 +532,7 @@ async def _agent_stream(req: AgentChatRequest):
         # (system + tools, ~1,800 tokens: 24s -> 0.6s); the clock goes on the newest message
         {"role": "system", "content": SYSTEM_PROMPT}
     ]
-    for m in req.messages[-40:]:
-        if m.role in ("user", "assistant") and m.content.strip():
-            messages.append({"role": m.role, "content": m.content})
+    messages += _history(req.messages, _HISTORY_CHARS_LOCAL if local else _HISTORY_CHARS_API)
     for m in reversed(messages):
         if m["role"] == "user":
             m["content"] = f"{m['content']}\n\n{_now_note()}"
@@ -553,7 +707,14 @@ async def _agent_stream(req: AgentChatRequest):
             for tc in assistant["tool_calls"]:
                 name, args = tc["function"]["name"], tc["function"]["arguments"]
                 yield _sse({"type": "tool_call", "id": tc["id"], "name": name, "args": args})
-                if name in SCREEN_TOOLS:
+                if name == "terminal_run":
+                    result = ""
+                    async for kind, val in _terminal(tc["id"], args, req.chat_id):
+                        if kind == "ev":
+                            yield _sse(val)
+                        else:
+                            result = val
+                elif name in SCREEN_TOOLS:
                     # live view: grab the agent's browser page every 1.5s while the tool works
                     task = asyncio.create_task(_run_tool(name, args, cfg))
                     while not task.done():
@@ -589,6 +750,18 @@ async def warmup() -> None:
                     pass
                 await asyncio.sleep(2)
             _, n_slots = await _local_n_ctx(session, endpoint)
+            # llama-server outlives backend restarts: if the agent slot already holds a
+            # conversation, it starts with this same prefix, and warming would evict the rest
+            if n_slots >= 2:
+                try:
+                    async with session.get(f"{base}/slots", timeout=aiohttp.ClientTimeout(total=3)) as r:
+                        slots = await r.json()
+                    held = next((int(x.get("n_prompt_tokens") or 0) for x in slots if x.get("id") == AGENT_SLOT), 0)
+                    if held > 0:
+                        print(f"[deepsiki/agent] warmup skipped: slot {AGENT_SLOT} already holds {held} tokens")
+                        return
+                except Exception:
+                    pass
             payload: dict[str, Any] = {
                 "model": model, "max_tokens": 1, "temperature": 0.6, "tools": TOOLS,
                 # the same bytes a real request starts with: SYSTEM_PROMPT is kept constant

@@ -819,6 +819,12 @@ app.add_middleware(
 @app.on_event("startup")
 async def _on_startup() -> None:
     _init_db()
+    asyncio.create_task(agent_mode.warmup())  # agent prompt into its own slot
+    if os.environ.get("DEEPSIKI_AGENT_ONLY") == "1":
+        # agent-only launch (start_deepsiki.ps1 -AgentOnly): no overlay to speak through, so
+        # no voice warm-ups and no spoken PC-monitor alerts
+        print("[deepsiki] agent-only: voice warm-ups and monitor alerts skipped")
+        return
     _monitor_agent.start(
         alert_cb=lambda text, emo, act: _speak_proactive(text, emo, act, event_type="monitor"),
         settings_getter=_load_settings,
@@ -829,7 +835,6 @@ async def _on_startup() -> None:
     asyncio.create_task(asyncio.to_thread(_warmup_tts))
     asyncio.create_task(asyncio.to_thread(_warmup_ocr))
     asyncio.create_task(_warmup_llm())
-    asyncio.create_task(agent_mode.warmup())  # agent prompt into its own slot
     asyncio.create_task(_warmup_sovits())
 
 

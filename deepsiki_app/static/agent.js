@@ -5,7 +5,7 @@
   const STORE = "deepsiki_agent_chats_v1";
   const TOOL_NAMES = {
     web_search: "웹 검색", news_search: "뉴스 검색", fetch_url: "페이지 읽기", browser_read: "브라우저 읽기",
-    browser_goal: "브라우저 조작", youtube_play: "유튜브", launch_app: "앱 실행",
+    terminal_run: "터미널", browser_goal: "브라우저 조작", youtube_play: "유튜브", launch_app: "앱 실행",
     sys_status: "PC 상태", git_status: "Git 상태", clipboard_read: "클립보드",
     media: "미디어", timer: "타이머", terminal_watch: "터미널 감시",
     devtools_console: "콘솔", devtools_network: "네트워크", devtools_dom: "요소", devtools_eval: "JS 실행",
@@ -205,6 +205,38 @@
   function toolArg(args) {
     try { const a = JSON.parse(args || "{}"); return a.arg != null ? String(a.arg) : args; } catch { return args || ""; }
   }
+  // "Run this command?" under a terminal step; any device showing the answer can decide
+  function approvalBar(d, ev) {
+    const bar = el("div", "approve");
+    const q = el("div", "approve-q", "이 명령을 실행할까요?");
+    const cmd = el("pre", "approve-cmd");
+    cmd.textContent = ev.command;
+    const row = el("div", "approve-row");
+    const mk = (label, cls, decision) => {
+      const b = el("button", `btn ${cls}`, label);
+      b.type = "button";
+      b.onclick = async () => {
+        row.querySelectorAll("button").forEach((x) => (x.disabled = true));
+        try {
+          const r = await fetch(`/api/agent/approve/${encodeURIComponent(ev.id)}`, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ decision }),
+          });
+          if (!r.ok && r.status !== 404) throw new Error(`HTTP ${r.status}`);
+        } catch (e) {
+          q.textContent = `보내지 못했어요 (${e.message}). 다시 눌러 주세요.`;
+          row.querySelectorAll("button").forEach((x) => (x.disabled = false));
+        }
+      };
+      return b;
+    };
+    row.append(mk("실행", "primary", "allow"), mk("이 대화에서 항상 허용", "", "always"), mk("거절", "danger", "deny"));
+    bar.append(q, cmd, row);
+    d.open = true;
+    d.append(bar);
+    document.title = "승인 필요 · 딥식이 에이전트";
+    row.firstChild.focus({ preventScroll: true });
+    return bar;
+  }
   function renderSteps(container, steps) {
     for (const s of steps || []) {
       if (s.type === "thinking") {
@@ -213,7 +245,7 @@
         d.querySelector(".inner").textContent = s.text;
         container.append(d);
       } else if (s.type === "tool") {
-        const d = el("details", "tool");
+        const d = el("details", s.name === "terminal_run" ? "tool term" : "tool");
         d.append(el("summary", "", `<b>${esc(TOOL_NAMES[s.name] || s.name)}</b><span class="args">${esc(toolArg(s.args))}</span>`), el("div", "inner"));
         d.querySelector(".inner").textContent = s.result || "";
         container.append(d);
@@ -502,8 +534,10 @@
         } else {
           const step = { type: "tool", name: ev.name, args: ev.args, result: "" };
           reply.steps.push(step);
-          const d = el("details", "tool");
+          const term = ev.name === "terminal_run";
+          const d = el("details", term ? "tool term" : "tool");
           d.append(el("summary", "live", `<b>${esc(TOOL_NAMES[ev.name] || ev.name)}</b><span class="args">${esc(toolArg(ev.args))}</span>`), el("div", "inner"));
+          if (term) d.open = true;  // a terminal shows its output as it runs
           w.insertBefore(d, body);
           toolEls[ev.id] = { d, step };
           // text written before a tool call is a preface; keep it but start the answer fresh
@@ -518,6 +552,23 @@
       } else if (ev.type === "screen") {
         setScreenLive(true);
         showScreen(ev);
+      } else if (ev.type === "approval") {
+        const t = toolEls[ev.id];
+        if (t && !t.ask) t.ask = approvalBar(t.d, ev);
+      } else if (ev.type === "approval_result") {
+        const t = toolEls[ev.id];
+        if (t) {
+          if (t.ask) { t.ask.remove(); t.ask = null; }
+          if (ev.decision === "deny" || ev.decision === "timeout") t.d.querySelector(".inner").textContent = ev.decision === "deny" ? "거절함" : "승인 시간이 지남";
+        }
+        document.title = "딥식이 에이전트";
+      } else if (ev.type === "terminal_output") {
+        const t = toolEls[ev.id];
+        if (t) {
+          const inner = t.d.querySelector(".inner");
+          inner.textContent += ev.text;
+          inner.scrollTop = inner.scrollHeight;
+        }
       } else if (ev.type === "tool_result") {
         setScreenLive(false);
         const t = toolEls[ev.id];

@@ -1,7 +1,11 @@
-﻿$ErrorActionPreference = "Continue"
+﻿# -AgentOnly (start_agent.vbs, the "딥식이 에이전트" shortcut): local LLM + backend + agent mode in
+# a Brave app window, without the Live2D overlay, push-to-talk or voice engines. The launcher exits
+# once it is up; "딥식이 끄기" (stop_deepsiki.ps1) turns it off.
+param([switch]$AgentOnly)
+$ErrorActionPreference = "Continue"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-Write-Host "=== 딥식이 데스크톱 컴패니언 실행 ===" -ForegroundColor Cyan
+Write-Host ($(if ($AgentOnly) { "=== 딥식이 에이전트 전용 실행 ===" } else { "=== 딥식이 데스크톱 컴패니언 실행 ===" })) -ForegroundColor Cyan
 
 function Test-Health($url) {
     try { return ((Invoke-RestMethod $url -TimeoutSec 2).status -eq "ok") } catch { return $false }
@@ -120,7 +124,7 @@ if (-not $UseLocalLlm) {
 # 1.5. Qwen3-TTS server (:48921) -- only in API mode, it needs the GPU the local LLM would use.
 $QwenProc = $null
 $QwenPy = "$Root\tools\qwen_tts\.venv\Scripts\python.exe"
-if ($TtsEngine -eq "qwen" -and -not $UseLocalLlm -and (Test-Path $QwenPy)) {
+if (-not $AgentOnly -and $TtsEngine -eq "qwen" -and -not $UseLocalLlm -and (Test-Path $QwenPy)) {
     if (Test-Health "http://127.0.0.1:48921/health") {
         Write-Host "[1.5/3] Qwen TTS 이미 실행 중 -> 재사용" -ForegroundColor DarkGreen
     } else {
@@ -134,7 +138,7 @@ if ($TtsEngine -eq "qwen" -and -not $UseLocalLlm -and (Test-Path $QwenPy)) {
 # 1.6. GPT-SoVITS server (:9880) -- same rule: API mode only, it needs the GPU.
 $SovitsProc = $null
 $SovitsPy = "$Root\tools\GPT-SoVITS\.venv\Scripts\python.exe"
-if ($TtsEngine -eq "sovits" -and -not $UseLocalLlm -and (Test-Path $SovitsPy)) {
+if (-not $AgentOnly -and $TtsEngine -eq "sovits" -and -not $UseLocalLlm -and (Test-Path $SovitsPy)) {
     try { $null = Invoke-WebRequest "http://127.0.0.1:9880/docs" -UseBasicParsing -TimeoutSec 1; $SovitsUp = $true } catch { $SovitsUp = $false }
     if ($SovitsUp) {
         Write-Host "[1.6/3] GPT-SoVITS 이미 실행 중 -> 재사용" -ForegroundColor DarkGreen
@@ -158,9 +162,13 @@ if ($OldBackends) {
     Start-Sleep -Milliseconds 600
 }
 Write-Host "[2/3] 딥식이 백엔드 시작 -> http://127.0.0.1:48920" -ForegroundColor Green
+# the backend skips the voice warm-ups (speech recognition, TTS, OCR) and the PC monitor's
+# spoken alerts when nothing is there to speak
+$env:DEEPSIKI_AGENT_ONLY = $(if ($AgentOnly) { "1" } else { "" })
 $AppProc = Start-Process -FilePath "$Root\voice_bridge\.venv\Scripts\python.exe" -ArgumentList @(
     "$Root\deepsiki_app\backend\app.py"
 ) -WorkingDirectory "$Root\deepsiki_app\backend" -WindowStyle Hidden -PassThru
+Remove-Item Env:DEEPSIKI_AGENT_ONLY -ErrorAction SilentlyContinue
 
 # Wait until BOTH local LLM and backend are genuinely ready
 Write-Host "로컬 LLM & 백엔드 준비 대기 중..." -ForegroundColor Yellow
@@ -222,7 +230,7 @@ if (-not $CdpReady -and -not (Get-Process brave -ErrorAction SilentlyContinue)) 
         "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe"
     )
     $BraveExe = $BraveCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($BraveExe) {
+    if ($BraveExe -and -not $AgentOnly) {
         Write-Host "[2.5/3] Brave Origin (CDP 9222 연동) 실행 -> 본인 창 실시간 조작 가능" -ForegroundColor Green
         # Brave 158 (Chromium 136+) ignores --remote-debugging-port on its default profile, so the
         # everyday profile was copied to C:\Users\melky\BraveDeepsiki (the taskbar shortcut uses it too).
@@ -230,6 +238,28 @@ if (-not $CdpReady -and -not (Get-Process brave -ErrorAction SilentlyContinue)) 
             '--user-data-dir="C:\Users\melky\BraveDeepsiki"', "--remote-debugging-port=9222"
         )
     }
+}
+
+# 3a. Agent only: open agent mode as an app window and leave everything running
+if ($AgentOnly) {
+    $AgentUrl = "http://127.0.0.1:48920/agent"
+    $BraveExe = @(
+        "$env:ProgramFiles\BraveSoftware\Brave-Origin\Application\brave.exe",
+        "$env:LOCALAPPDATA\BraveSoftware\Brave-Origin\Application\brave.exe",
+        "$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe",
+        "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe"
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($BraveExe) {
+        # the same profile and CDP port as the agent's browser tools, so this is also the window
+        # they can see and drive; --app gives it its own window without tabs or address bar
+        Start-Process -FilePath $BraveExe -ArgumentList @(
+            '--user-data-dir="C:\Users\melky\BraveDeepsiki"', "--remote-debugging-port=9222", "--app=$AgentUrl"
+        )
+    } else {
+        Start-Process $AgentUrl
+    }
+    Write-Host "에이전트 모드 실행 완료 -> $AgentUrl (끄기: 바탕화면 '딥식이 끄기')" -ForegroundColor Green
+    exit 0
 }
 
 # 3. Launch Transparent Desktop Overlay

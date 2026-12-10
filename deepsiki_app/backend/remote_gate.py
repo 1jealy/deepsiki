@@ -26,7 +26,7 @@ TAILNET = ipaddress.ip_network("100.64.0.0/10")
 COOKIE = "deepsiki_agent"
 # what a remote device may reach once logged in
 REMOTE_PATHS = ("/agent", "/static/agent.js", "/static/agent/agent.css", "/api/agent/chat")
-REMOTE_PREFIXES = ("/api/agent/chats", "/api/agent/jobs")  # shared conversations, running answers
+REMOTE_PREFIXES = ("/api/agent/chats", "/api/agent/jobs", "/api/agent/approve")  # shared conversations, running answers
 
 _fails: dict[str, list[float]] = {}
 
