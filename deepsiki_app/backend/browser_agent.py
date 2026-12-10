@@ -8,7 +8,7 @@ Supports two seamless modes selectable in Settings:
      Protocol (`http://127.0.0.1:9222`, launched with `--remote-debugging-port=9222`).
 
 Safety Guardrails:
-  - Hard 5-step maximum per user request
+  - Capped at 8 steps max (default 6) per user request
   - Blocks clicking elements containing destructive/financial keywords (삭제, 결제, 송금, etc.)
   - Blocks typing into password fields (<input type="password">)
   - Blocks non-HTTP(S) schemes (file://, chrome://, javascript:)
@@ -42,27 +42,35 @@ BROWSER_CANDIDATES = [
 _DOM_SNAPSHOT_JS = r"""() => {
   const els = [];
   window.__dsAgentEls = [];
-  const sel = 'a[href], button, input:not([type="hidden"]), textarea, [role="button"], [role="link"]';
+  const sel = [
+    'a[href]', 'button', 'input:not([type="hidden"])', 'textarea', 'select',
+    '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]',
+    '[role="option"]', '[role="checkbox"]', '[contenteditable="true"]'
+  ].join(', ');
   const nodes = document.querySelectorAll(sel);
   for (const el of nodes) {
-    if (els.length >= 22) break;
+    if (els.length >= 45) break;
     const rect = el.getBoundingClientRect();
-    if (rect.width < 8 || rect.height < 8) continue;
-    if (rect.bottom < 0 || rect.top > window.innerHeight + 120) continue;
+    if (rect.width < 6 || rect.height < 6) continue;
+    if (rect.bottom < 0 || rect.top > window.innerHeight + 220) continue;
     const style = window.getComputedStyle(el);
     if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') continue;
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute('type') || '').toLowerCase();
     if (tag === 'input' && type === 'password') continue; // never expose password inputs
-    const label = (
+    let label = (
       el.innerText ||
       el.getAttribute('aria-label') ||
       el.getAttribute('placeholder') ||
       el.getAttribute('title') ||
       el.value ||
       ''
-    ).replace(/\s+/g, ' ').trim().slice(0, 60);
-    if (!label && tag !== 'input' && tag !== 'textarea') continue;
+    ).replace(/\s+/g, ' ').trim().slice(0, 64);
+    if (tag === 'select') {
+      const opts = Array.from(el.options || []).slice(0, 6).map(o => (o.text || o.value || '').trim()).filter(Boolean);
+      label = (label ? label + ' ' : '') + '(옵션: ' + opts.join(', ') + ')';
+    }
+    if (!label && tag !== 'input' && tag !== 'textarea' && tag !== 'select' && !el.isContentEditable) continue;
     const idx = window.__dsAgentEls.length;
     window.__dsAgentEls.push(el);
     els.push({ idx, tag, type, label: label || '(입력창)' });
@@ -70,7 +78,7 @@ _DOM_SNAPSHOT_JS = r"""() => {
   const mainText = (document.body ? document.body.innerText : '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 1200);
+    .slice(0, 1500);
   return {
     title: document.title || '',
     url: location.href || '',
@@ -114,13 +122,20 @@ def _extract_youtube_query(goal: str) -> Optional[str]:
     q = re.sub(r"\s+", " ", q).strip()
     return q if len(q) >= 1 else None
 
-_AGENT_SYSTEM_PROMPT = """너는 브라우저 조작 에이전트야. 사용자의 목표를 달성하기 위해 현재 웹페이지의 DOM 목록을 보고 **딱 하나의 JSON 행동**만 출력해.
+_AGENT_SYSTEM_PROMPT = """너는 브라우저 미세조작 에이전트야. 사용자의 목표를 달성하기 위해 현재 웹페이지의 탭·DOM 목록을 보고 **딱 하나의 JSON 행동**만 출력해.
 가능한 행동:
 - {"action":"goto","url":"https://..."}
 - {"action":"click","index":번호}
+- {"action":"hover","index":번호}
 - {"action":"type","index":번호,"text":"입력할 텍스트","enter":true}
-- {"action":"scroll","direction":"down"}
+- {"action":"select","index":번호,"value":"옵션 텍스트 또는 값"}
+- {"action":"press","key":"Enter 또는 Escape 또는 Space 또는 Tab 또는 ArrowDown"}
+- {"action":"scroll","direction":"down 또는 up"}
+- {"action":"switch_tab","index":탭번호}
+- {"action":"new_tab","url":"https://..."}
+- {"action":"close_tab"}
 - {"action":"back"}
+- {"action":"wait","ms":1500}
 - {"action":"done","summary":"완료 결과 또는 페이지 핵심 요약(한국어 1~2문장)"}
 
 규칙:
@@ -150,6 +165,39 @@ _YT_AD_SKIP_JS = r"""() => {
     }
   }, 400);
 }"""
+
+
+async def _fetch_first_youtube_video(query: str) -> Optional[tuple[str, str]]:
+    """Fetch the first YouTube watch URL & title via plain HTTP (~0.4s, no extra browser!)."""
+    import aiohttp
+
+    url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(query)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ko-KR,ko;q=0.9",
+    }
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status != 200:
+                    return None
+                html = await resp.text()
+        m_id = re.search(r'"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"', html)
+        if not m_id:
+            return None
+        vid_id = m_id.group(1)
+        m_title = re.search(
+            r'"videoRenderer":\{"videoId":"' + re.escape(vid_id) + r'".*?"title":\{"runs":\[\{"text":"([^"]+)"',
+            html,
+        )
+        title = m_title.group(1) if m_title else query
+        return f"https://www.youtube.com/watch?v={vid_id}", title
+    except Exception as exc:
+        print(f"[deepsiki/browser] YouTube HTTP lookup skipped: {exc}")
+        return None
 
 
 def find_browser_executable() -> Optional[str]:
@@ -261,8 +309,20 @@ class BrowserAgentManager:
             self._page = pages[-1] if pages else await self._context.new_page()
             return self._page
 
-        # Dedicated mode: launch installed Brave/Chrome/Edge with --remote-debugging-port=9223
-        # and attach via CDP (avoids Playwright pipe hangs on Brave Origin and starts in ~1s!).
+        # Dedicated mode: FIRST try attaching to the user's own Brave/Chrome on 9222 if open!
+        # Otherwise launch a dedicated Brave window on 9223 via Windows Shell.
+        if cdp_url:
+            try:
+                self._browser = await self._pw.chromium.connect_over_cdp(cdp_url, timeout=900)
+                self._mode = "cdp"
+                contexts = self._browser.contexts
+                self._context = contexts[0] if contexts else await self._browser.new_context()
+                pages = self._context.pages
+                self._page = pages[-1] if pages else await self._context.new_page()
+                return self._page
+            except Exception:
+                pass
+
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         dedicated_cdp = f"http://127.0.0.1:{self._dedicated_port}"
         try:
@@ -272,26 +332,31 @@ class BrowserAgentManager:
             if not exe:
                 await self.close()
                 raise RuntimeError("설치된 Brave/Chrome/Edge 브라우저를 찾지 못했습니다.")
-            # Explicitly set SW_SHOWMAXIMIZED so Brave NEVER inherits SW_HIDE from a hidden app.py!
-            si = None
-            if os.name == "nt":
-                si = subprocess.STARTUPINFO()
-                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                si.wShowWindow = 3  # SW_SHOWMAXIMIZED
-            self._proc = subprocess.Popen(
-                [
-                    exe,
-                    f"--remote-debugging-port={self._dedicated_port}",
-                    f"--user-data-dir={self.profile_dir}",
-                    "--start-maximized",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "about:blank",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                startupinfo=si,
+            # Launch via Windows Shell (ShellExecuteW SW_SHOWMAXIMIZED) so Brave ALWAYS
+            # appears visibly on the user's interactive desktop even if app.py is hidden!
+            args_str = (
+                f'--remote-debugging-port={self._dedicated_port} '
+                f'--user-data-dir="{self.profile_dir}" '
+                '--start-maximized --no-first-run --no-default-browser-check about:blank'
             )
+            if os.name == "nt":
+                import ctypes
+
+                ctypes.windll.shell32.ShellExecuteW(None, "open", exe, args_str, None, 3)
+            else:
+                self._proc = subprocess.Popen(
+                    [
+                        exe,
+                        f"--remote-debugging-port={self._dedicated_port}",
+                        f"--user-data-dir={self.profile_dir}",
+                        "--start-maximized",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "about:blank",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
             self._browser = await self._connect_cdp_with_retry(dedicated_cdp, timeout_sec=8.0)
 
         contexts = self._browser.contexts
@@ -319,6 +384,58 @@ class BrowserAgentManager:
         except Exception:
             return {"title": "", "url": page.url or "", "elements": [], "text": ""}
 
+    async def _list_tabs(self, current_page) -> str:
+        if not self._context:
+            return ""
+        lines: list[str] = []
+        for i, p in enumerate(self._context.pages[:12]):
+            try:
+                title = (await p.title())[:40] if not p.is_closed() else "(닫힘)"
+                url = (p.url or "")[:60]
+                mark = " (현재)" if p == current_page else ""
+                lines.append(f"[{i}] {title or url}{mark}")
+            except Exception:
+                continue
+        return "\n".join(lines)
+
+    async def _front_page(self, page):
+        """In the user's own Brave, act on the tab they are looking at, not the newest one.
+
+        Playwright lists tabs in creation order, so "지금 페이지 요약해줘" read an empty new
+        tab while GitHub was in front, and every tab reports visibilityState "visible". The
+        browser's own /json list is ordered by last activation, so its first page is the one
+        in front.
+        """
+        if self._mode != "cdp" or self._context is None or not self._cdp_url:
+            return page
+        try:
+            import urllib.request
+
+            raw = await asyncio.to_thread(
+                lambda: urllib.request.urlopen(f"{self._cdp_url}/json", timeout=2).read()
+            )
+            front = next((t["id"] for t in json.loads(raw) if t.get("type") == "page"), None)
+            if not front:
+                return page
+            for p in self._context.pages:
+                session = await self._context.new_cdp_session(p)
+                try:
+                    info = await session.send("Target.getTargetInfo")
+                finally:
+                    await session.detach()
+                if info.get("targetInfo", {}).get("targetId") == front:
+                    self._page = p
+                    return p
+        except Exception:
+            pass
+        return page
+
+    async def _bring_visible(self, page) -> None:
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
+
     async def run_goal(
         self,
         goal: str,
@@ -326,12 +443,27 @@ class BrowserAgentManager:
         mode: str = "dedicated",
         cdp_url: str = "http://127.0.0.1:9222",
         llm_call: Optional[Callable[[list[dict[str, str]]], Awaitable[str]]] = None,
-        max_steps: int = 3,
+        max_steps: int = 6,
     ) -> str:
         """Execute a multi-step browser goal safely and return a concise Korean result."""
         async with self._lock:
+            # Fast-Path 0 (no extra browser window!): for YouTube play in dedicated mode,
+            # look up the exact watch URL via HTTP and open it right in the user's OWN Brave!
+            yt_q = _extract_youtube_query(goal)
+            if yt_q and mode != "cdp" and os.name == "nt":
+                found = await _fetch_first_youtube_video(yt_q)
+                if found:
+                    watch_url, vid_title = found
+                    os.startfile(watch_url)
+                    return f"유튜브에서 '{yt_q}' 첫 번째 영상 '{vid_title}'을 주인님 브라우저에서 바로 열었습니다."
+                search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(yt_q)
+                os.startfile(search_url)
+                return f"유튜브에서 '{yt_q}' 검색 페이지를 주인님 브라우저에서 열었습니다."
+
             try:
                 page = await self._ensure_page(mode, cdp_url)
+                page = await self._front_page(page)
+                await self._bring_visible(page)
             except Exception as exc:
                 return str(exc)
 
@@ -354,10 +486,18 @@ class BrowserAgentManager:
                     first_vid = page.locator("ytd-video-renderer a#video-title").first
                     await first_vid.wait_for(state="visible", timeout=8000)
                     vid_title = (await first_vid.inner_text()).strip()
+                    href = await first_vid.get_attribute("href")
+                    if mode == "dedicated" and href and href.startswith("/watch") and os.name == "nt":
+                        # Open directly in the user's own visible Brave Origin (with full ad-block & login!)
+                        watch_url = "https://www.youtube.com" + href
+                        os.startfile(watch_url)
+                        return f"유튜브에서 '{yt_q}' 첫 번째 영상 '{vid_title}'을 사용자 브라우저에서 바로 열었습니다."
                     await first_vid.click()
                     await page.wait_for_timeout(800)
                     return f"유튜브에서 '{yt_q}' 검색 후 첫 번째 영상 '{vid_title}'을 재생했습니다."
                 except Exception:
+                    if mode == "dedicated" and os.name == "nt":
+                        os.startfile(url)
                     return f"유튜브에서 '{yt_q}' 검색 결과 페이지를 열었습니다."
 
             # Fast-Path 3: Simple back navigation
@@ -369,20 +509,22 @@ class BrowserAgentManager:
             if llm_call is None:
                 return "브라우저 에이전트 LLM 호출 함수가 연결되지 않았습니다."
 
-            # General Multi-Step LLM Agent Loop (capped at max_steps)
+            # General Multi-Step LLM Agent Loop (capped at 8 steps, default 6)
             history_log: list[str] = []
-            for step in range(1, max(1, min(5, max_steps)) + 1):
+            for step in range(1, max(1, min(8, max_steps)) + 1):
                 snap = await self._snapshot(page)
                 el_lines = "\n".join(
-                    f"[{e['idx']}] <{e['tag']}> {e['label']}" for e in snap.get("elements", [])[:22]
+                    f"[{e['idx']}] <{e['tag']}> {e['label']}" for e in snap.get("elements", [])[:45]
                 )
+                tabs_block = await self._list_tabs(page)
                 user_prompt = (
                     f"목표: {goal}\n"
                     f"현재 스텝: {step}/{max_steps}\n"
                     f"현재 페이지: {snap.get('title')} ({snap.get('url')})\n"
-                    f"이전 행동: {', '.join(history_log) if history_log else '없음'}\n"
-                    f"클릭/입력 가능한 요소:\n{el_lines or '(없음)'}\n"
-                    f"페이지 본문 일부:\n{snap.get('text', '')[:400]}"
+                    + (f"열린 탭:\n{tabs_block}\n" if tabs_block else "")
+                    + f"이전 행동: {', '.join(history_log) if history_log else '없음'}\n"
+                    f"클릭/입력/선택 가능한 요소:\n{el_lines or '(없음)'}\n"
+                    f"페이지 본문 일부:\n{snap.get('text', '')[:500]}"
                 )
                 raw = await llm_call(
                     [
@@ -412,48 +554,143 @@ class BrowserAgentManager:
                     except Exception as exc:
                         history_log.append(f"goto failed: {exc}")
 
-                elif kind == "click":
+                elif kind in ("click", "hover"):
                     idx = act.get("index")
                     els = snap.get("elements", [])
                     if not isinstance(idx, int) or idx < 0 or idx >= len(els):
                         history_log.append(f"invalid index {idx}")
                         continue
                     label = els[idx]["label"]
-                    if tools_agent.is_dangerous_click_target(label):
+                    if kind == "click" and tools_agent.is_dangerous_click_target(label):
                         return f"안전상 '{label}' 버튼 클릭은 자동 차단했습니다."
                     try:
-                        await page.evaluate("(i) => { window.__dsAgentEls[i]?.click(); }", idx)
-                        await page.wait_for_timeout(900)
-                        history_log.append(f"click [{idx}] {label}")
+                        box = await page.evaluate(
+                            """(i) => {
+                              const el = window.__dsAgentEls[i];
+                              if (!el) return null;
+                              el.scrollIntoView({ block: 'center', inline: 'center' });
+                              const r = el.getBoundingClientRect();
+                              return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+                            }""",
+                            idx,
+                        )
+                        if box and box["w"] > 2 and box["h"] > 2:
+                            if kind == "hover":
+                                await page.mouse.move(box["x"], box["y"], steps=6)
+                            else:
+                                await page.mouse.click(box["x"], box["y"])
+                        elif kind == "click":
+                            await page.evaluate("(i) => { window.__dsAgentEls[i]?.click(); }", idx)
+                        await page.wait_for_timeout(750)
+                        history_log.append(f"{kind} [{idx}] {label}")
                     except Exception as exc:
-                        history_log.append(f"click failed: {exc}")
+                        history_log.append(f"{kind} failed: {exc}")
 
                 elif kind == "type":
                     idx = act.get("index")
-                    txt = str(act.get("text") or "")[:120]
+                    txt = str(act.get("text") or "")[:160]
                     press_enter = bool(act.get("enter", True))
                     els = snap.get("elements", [])
                     if not isinstance(idx, int) or idx < 0 or idx >= len(els):
                         history_log.append(f"invalid index {idx}")
                         continue
                     try:
-                        await page.evaluate(
-                            """([i, val]) => {
+                        info = await page.evaluate(
+                            """(i) => {
                               const el = window.__dsAgentEls[i];
-                              if (!el || (el.type || '').toLowerCase() === 'password') return;
+                              if (!el) return null;
+                              if ((el.type || '').toLowerCase() === 'password') return { blocked: true };
+                              el.scrollIntoView({ block: 'center', inline: 'center' });
                               el.focus();
-                              el.value = val;
-                              el.dispatchEvent(new Event('input', { bubbles: true }));
-                              el.dispatchEvent(new Event('change', { bubbles: true }));
+                              const r = el.getBoundingClientRect();
+                              return { blocked: false, x: r.left + r.width / 2, y: r.top + r.height / 2 };
                             }""",
-                            [idx, txt],
+                            idx,
                         )
+                        if not info or info.get("blocked"):
+                            history_log.append("type blocked (password/missing)")
+                            continue
+                        await page.mouse.click(info["x"], info["y"])
+                        await page.keyboard.press("Control+a")
+                        await page.keyboard.press("Backspace")
+                        await page.keyboard.insert_text(txt)
                         if press_enter:
                             await page.keyboard.press("Enter")
-                        await page.wait_for_timeout(900)
+                        await page.wait_for_timeout(850)
                         history_log.append(f"type '{txt}'")
                     except Exception as exc:
                         history_log.append(f"type failed: {exc}")
+
+                elif kind == "select":
+                    idx = act.get("index")
+                    val = str(act.get("value") or "").strip()
+                    els = snap.get("elements", [])
+                    if not isinstance(idx, int) or idx < 0 or idx >= len(els) or not val:
+                        history_log.append(f"invalid select {idx}")
+                        continue
+                    try:
+                        chosen = await page.evaluate(
+                            """([i, v]) => {
+                              const el = window.__dsAgentEls[i];
+                              if (!el || el.tagName.toLowerCase() !== 'select') return null;
+                              const low = v.toLowerCase();
+                              const opt = Array.from(el.options).find(
+                                o => (o.text || '').trim().toLowerCase().includes(low) || (o.value || '').toLowerCase() === low
+                              );
+                              if (!opt) return null;
+                              el.value = opt.value;
+                              el.dispatchEvent(new Event('input', { bubbles: true }));
+                              el.dispatchEvent(new Event('change', { bubbles: true }));
+                              return opt.text || opt.value;
+                            }""",
+                            [idx, val],
+                        )
+                        await page.wait_for_timeout(600)
+                        history_log.append(f"select [{idx}] {chosen or 'not-found'}")
+                    except Exception as exc:
+                        history_log.append(f"select failed: {exc}")
+
+                elif kind == "press":
+                    key = str(act.get("key") or "Enter").strip()
+                    if key in ("Enter", "Escape", "Space", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Backspace"):
+                        await page.keyboard.press(key)
+                        await page.wait_for_timeout(500)
+                        history_log.append(f"press {key}")
+
+                elif kind == "switch_tab":
+                    idx = act.get("index")
+                    pages = self._context.pages if self._context else []
+                    if isinstance(idx, int) and 0 <= idx < len(pages):
+                        page = pages[idx]
+                        self._page = page
+                        await self._bring_visible(page)
+                        await page.wait_for_timeout(400)
+                        history_log.append(f"switch_tab [{idx}]")
+                    else:
+                        history_log.append(f"invalid tab {idx}")
+
+                elif kind == "new_tab":
+                    url = str(act.get("url") or "").strip()
+                    new_p = await self._context.new_page()
+                    page = new_p
+                    self._page = new_p
+                    await self._bring_visible(page)
+                    if _is_safe_http_url(url):
+                        await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                    history_log.append(f"new_tab {url}")
+
+                elif kind == "close_tab":
+                    if len(self._context.pages) > 1:
+                        await page.close()
+                        self._page = self._context.pages[-1]
+                        page = self._page
+                        await self._bring_visible(page)
+                        history_log.append("close_tab")
+
+                elif kind == "wait":
+                    ms = max(300, min(3000, int(act.get("ms") or 1200)))
+                    await page.wait_for_timeout(ms)
+                    history_log.append(f"wait {ms}ms")
 
                 elif kind == "scroll":
                     direction = str(act.get("direction") or "down").lower()

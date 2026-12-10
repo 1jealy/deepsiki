@@ -186,7 +186,11 @@ function createOverlayWindow() {
     }
   });
 
-  mainWindow.loadURL(APP_URL).catch(() => {});
+  // The page is served without cache headers by older backends, so Electron kept running a stale
+  // app.js after updates. Start from a clean HTTP cache every launch (it is all local anyway).
+  session.defaultSession.clearCache()
+    .catch(() => {})
+    .finally(() => mainWindow.loadURL(APP_URL).catch(() => {}));
 
   mainWindow.webContents.on("render-process-gone", (_e, details) => {
     console.error("[overlay] render-process-gone:", details);
@@ -277,7 +281,7 @@ ipcMain.handle("overlay:capture-thumb-bytes", async () => {
 app.whenReady().then(() => {
   createOverlayWindow();
   tray = new Tray(getTrayIcon());
-  tray.setToolTip("딥식이 (좌클릭: 숨기기/보이기 · 우클릭: 메뉴 · Ctrl+Shift+S: 화면 보기)");
+  tray.setToolTip("딥식이 (좌클릭: 숨기기/보이기 · 우클릭: 메뉴 · Ctrl+Shift+S: 화면 보기 · Ctrl+Shift+Space: 말하기)");
   tray.setContextMenu(buildTrayMenu());
   tray.on("click", () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -295,10 +299,55 @@ app.whenReady().then(() => {
   } catch (e) {
     console.warn("[overlay] globalShortcut failed:", e);
   }
+
+  // Push-to-talk: press once, then speak; the mic sends what it hears when you pause.
+  // (Electron global shortcuts only report key presses, not releases, so it is press-then-talk.)
+  try {
+    const ok = globalShortcut.register("CommandOrControl+Shift+Space", () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("overlay:push-to-talk");
+      }
+    });
+    if (!ok) console.warn("[overlay] Ctrl+Shift+Space is taken by another app");
+  } catch (e) {
+    console.warn("[overlay] push-to-talk shortcut failed:", e);
+  }
+
+  // Right Ctrl push-to-talk: hold to talk (release sends), or tap and talk (a pause sends).
+  startPttHook();
 });
+
+let pttHook = null;
+function startPttHook() {
+  if (process.platform !== "win32") return;
+  const { spawn } = require("child_process");
+  try {
+    pttHook = spawn("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", path.join(__dirname, "ptt_hook.ps1"),
+    ], { windowsHide: true });
+  } catch (e) {
+    console.warn("[overlay] Right Ctrl push-to-talk unavailable:", e);
+    return;
+  }
+  let buf = "";
+  pttHook.stdout.on("data", (chunk) => {
+    buf += chunk.toString();
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const ev = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!mainWindow || mainWindow.isDestroyed()) continue;
+      if (ev === "down") mainWindow.webContents.send("overlay:push-to-talk", { hold: true });
+      else if (ev === "up") mainWindow.webContents.send("overlay:push-to-talk-release");
+    }
+  });
+  pttHook.on("exit", () => { pttHook = null; });
+}
 
 app.on("will-quit", () => {
   try { globalShortcut.unregisterAll(); } catch (_) {}
+  try { if (pttHook) pttHook.kill(); } catch (_) {}
 });
 
 app.on("window-all-closed", () => {

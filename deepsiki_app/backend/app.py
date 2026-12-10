@@ -16,6 +16,7 @@ import io
 import json
 import os
 import re
+import urllib.parse
 import sqlite3
 import threading
 import time
@@ -33,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import browser_agent
+import monitor_agent
 import tools_agent
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -91,7 +93,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "local_llm_url": "http://127.0.0.1:8080/v1",
     "local_llm_model": "gemma-4-E4B-it-Q4_K_M",
     "api_llm_url": "https://api.deepseek.com/v1",
-    "api_llm_model": "deepseek-chat",
+    "api_llm_model": "deepseek-flash",
+    # deepseek-flash reasons before answering (low/high/max). Measured 2026-12-09 on the real
+    # prompt: low ~1.1s to first word vs ~1.6s at the default "high", answers just as good.
+    "api_reasoning_effort": "low",
+    "sovits_voice": "voice",  # tools/GPT-SoVITS/ref/<id>.wav, see /api/voices
     "api_llm_key": "",
     "temperature": 0.88,
     "max_tokens": 120,
@@ -106,9 +112,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "browser_agent_enabled": True,
     "browser_agent_mode": "dedicated",  # "dedicated" | "cdp"
     "browser_cdp_url": "http://127.0.0.1:9222",
+    "monitor_enabled": True,
+    "resource_alert_enabled": True,
+    "gpu_temp_warn_c": 83,
+    "ram_warn_pct": 92,
     "bubble_enabled": False,
     "auto_screen_watch": False,
     "auto_screen_cooldown_sec": 75,
+    "proactive_enabled": True,  # 딥식이 speaks first after the user has been quiet a while
+    "proactive_idle_min": 10,
+    "ptt_only": False,  # True: the mic listens only after the push-to-talk key
     "tts_voice": "ko-KR-SunHiNeural",
     "tts_rate": "+4%",
     "tts_pitch": "+2Hz",
@@ -125,9 +138,13 @@ SYSTEM_RULES_TEMPLATE = """{persona_prompt}
   감정: happy 기쁨 / excited 신남 / shy 칭찬받거나 쑥스러움 / pout 투정·질투 / surprised 놀람 / sad 서운함·걱정 / curious 정말 궁금할 때만 / neutral 평소
   행동(없으면 생략): nod 끄덕 / tilt 갸웃 / bounce 들썩 / lean 다가감 / turnaway 고개 돌림 / point 가리킴
 - 물결표(~)나 늘여쓰기는 쓰지 않는다.
+- 너는 이 PC의 llama-server(라마 서버)에서 돌아간다. 메모리를 많이 쓰는 라마 서버는 바로 너 자신이다.
+- 바로 앞 대답에서 한 말이나 수치를 다시 말하지 않는다. 같은 얘기가 이어지면 새로운 반응을 한다.
 - 사용자 말 앞의 [지금: ... · ...]은 그 말을 한 시각과 대답 요령이다. 요령은 따르고, 시간 얘기는 필요할 때만 하며, 이 표시를 따라 쓰지 않는다.
 - 사용자가 취향·이름·일정·습관 등 오래 기억할 개인 정보를 말하면 대사 맨 끝에 [MEM:기억할 한 줄]을 붙인다 (평범한 잡담엔 붙이지 않는다).
 - [실행한 PC 동작 결과]나 [실시간 웹 검색 결과]가 주어지면 그 내용을 바탕으로 자연스럽게 대답한다.
+- 부탁을 들어줄 때도 "네, 주인님. ~해 드릴게요" 같은 틀에 박힌 대답 대신, 한 일을 짧게 말하고 네 한마디를 붙인다.
+- 그 일을 할 도구가 없으면 "해 드릴게요"라고 약속하지 말고 못 한다고 짧게 말한다. 날씨·수치·검색 내용은 [도구 실행 완료]에 나온 것만 말하고, 결과가 없으면 지어내지 않는다.
 
 # 대화 예시 (흐름만 참고하고 문장은 재사용하지 마라)
 User: 아 오늘 진짜 피곤해서 뻗을 것 같다.
@@ -146,7 +163,13 @@ User: 저녁 뭐 먹지, 김치찌개랑 돈가스 중에 골라줘.
 Assistant: [happy:point] 무조건 김치찌개죠. 이 시간에 돈가스 먹으면 주인님 내일 아침에 백 프로 후회해요.
 
 User: 너 진짜 말 잘 들어준다, 고마워.
-Assistant: [shy:turnaway] 어, 뭐예요 갑자기. 빈말이라도 좋으니까 한 번만 더 해주시면 안 돼요?"""
+Assistant: [shy:turnaway] 어, 뭐예요 갑자기. 빈말이라도 좋으니까 한 번만 더 해주시면 안 돼요?
+
+User: 볼륨 좀 줄여줘. [도구 실행 완료 (media): 볼륨을 낮췄습니다.]
+Assistant: [neutral:nod] 줄였어요. 이 정도면 제 목소리는 아직 잘 들릴 거예요.
+
+User: 카톡으로 친구한테 늦는다고 보내줘.
+Assistant: [sad:tilt] 카톡은 제가 못 보내요. 대신 보낼 문장은 바로 써 드릴 수 있어요."""
 
 VALID_EMOTIONS = {"neutral", "happy", "shy", "excited", "surprised", "sad", "pout", "angry", "curious"}
 VALID_ACTIONS = {"none", "nod", "tilt", "bounce", "lean", "turnaway", "point"}
@@ -200,7 +223,13 @@ def _get_recent_messages(limit: int = 12) -> list[dict[str, str]]:
         rows = conn.execute(
             "SELECT role, content FROM messages ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
-    return [{"role": r, "content": _TIME_PREFIX_RE.sub("", c)} for r, c in reversed(rows)]
+    out = []
+    for r, c in reversed(rows):
+        c = _TIME_PREFIX_RE.sub("", c)
+        if r == "user" and c == PROACTIVE_MARK:
+            continue
+        out.append({"role": r, "content": c})
+    return out
 
 
 HISTORY_MIN_MESSAGES = 12
@@ -368,6 +397,14 @@ _STT_NOISE_SET = {
     "yeah", "yeah.", "the", "the.", "okay", "okay.", "ok", "ok.", "um", "uh",
     "응", "어", "음", "아", "네", "예", "뭐", "뭐.", "2.", "1.",
 }
+# Lone fillers / sentence starters: a pause cut the utterance off ("그.", "그리고."), and
+# answering them gave empty replies like "네, 주인님. 말씀 이어가 주세요." (6 of 37 turns).
+_STT_FILLER_SET = {
+    "그", "저", "이", "에", "으", "흠", "엄", "하", "허", "와", "오",
+    "그리고", "그래서", "근데", "그런데", "그러니까", "저기", "있잖아", "이제", "막", "좀",
+    "하니까", "그니까", "근까", "그러면", "그럼", "그게", "그거", "어어", "음음", "아아",
+}
+_STT_PUNCT_RE = re.compile(r"[\s.,!?;:~…·\-\"'“”‘’]+")
 _HANGUL_RE = re.compile(r"[가-힣]")
 
 
@@ -390,6 +427,9 @@ def _transcribe_sync(raw: bytes) -> str:
         return ""
     low = text.lower().strip(" .,!?;:")
     if low in _STT_NOISE_SET or text.lower() in _STT_NOISE_SET:
+        return ""
+    bare = _STT_PUNCT_RE.sub("", low)
+    if bare in _STT_NOISE_SET or bare in _STT_FILLER_SET:
         return ""
     # Reject short non-Korean hallucinations (e.g. random CJK/English noise bursts)
     if not _HANGUL_RE.search(text) and len(low) < 8:
@@ -588,6 +628,98 @@ async def _synthesize_edge_tts_mp3(text: str, cfg: dict[str, Any]) -> bytes:
     return bytes(buf)
 
 
+# ---------------------------------------------------------------------------
+# GPT-SoVITS voices: each voice is a short reference clip <id>.wav plus its exact transcript
+# <id>.txt in tools/GPT-SoVITS/ref; voices.json holds the display names. A new upload always gets
+# a new id, because GPT-SoVITS caches the reference by path.
+# ---------------------------------------------------------------------------
+SOVITS_REF_DIR = ROOT_DIR.parent / "tools" / "GPT-SoVITS" / "ref"
+SOVITS_REF_SR = 32000
+SOVITS_REF_MAX_S = 9.5  # GPT-SoVITS wants a 3-10s reference
+
+
+def _sovits_index() -> dict[str, dict[str, Any]]:
+    try:
+        return json.loads((SOVITS_REF_DIR / "voices.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _sovits_voices() -> list[dict[str, Any]]:
+    idx = _sovits_index()
+    out = []
+    for wav in sorted(SOVITS_REF_DIR.glob("*.wav"), key=lambda p: p.stat().st_mtime):
+        vid = wav.stem
+        txt = SOVITS_REF_DIR / f"{vid}.txt"
+        if not txt.exists():
+            continue
+        out.append({
+            "id": vid,
+            "label": str(idx.get(vid, {}).get("label") or vid),
+            "text": txt.read_text(encoding="utf-8").strip(),
+        })
+    return out
+
+
+def _sovits_voice_id(cfg: dict[str, Any]) -> str:
+    vid = str(cfg.get("sovits_voice") or "voice")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", vid) or not (SOVITS_REF_DIR / f"{vid}.wav").exists():
+        vid = "voice"
+    return vid
+
+
+def _prepare_sovits_ref(raw: bytes) -> np.ndarray:
+    """Decode any audio/video file to 32kHz mono, trim silence, cut to <=9.5s at a quiet spot."""
+    import av
+
+    container = av.open(io.BytesIO(raw))
+    resampler = av.audio.resampler.AudioResampler(format="flt", layout="mono", rate=SOVITS_REF_SR)
+    chunks = []
+    for frame in container.decode(audio=0):
+        for r in resampler.resample(frame):
+            chunks.append(r.to_ndarray().reshape(-1))
+    for r in resampler.resample(None):
+        chunks.append(r.to_ndarray().reshape(-1))
+    container.close()
+    if not chunks:
+        raise ValueError("소리를 찾지 못했어요")
+    x = np.concatenate(chunks).astype(np.float32)
+    win = SOVITS_REF_SR // 50  # 20ms frames
+    n = len(x) // win
+    if n < 10:
+        raise ValueError("너무 짧아요 (3초 이상 필요)")
+    rms = np.sqrt(np.mean(x[: n * win].reshape(n, win) ** 2, axis=1))
+    loud = np.where(rms > max(0.01, float(rms.max()) * 0.06))[0]
+    if loud.size == 0:
+        raise ValueError("목소리가 너무 작아요")
+    start = max(0, int(loud[0]) - 5)
+    end = min(n, int(loud[-1]) + 8)
+    max_frames = int(SOVITS_REF_MAX_S * 50)
+    if end - start > max_frames:
+        # cut at the quietest 200ms between 6s and 9.5s so no word is chopped in half
+        lo, hi = start + 6 * 50, start + max_frames
+        seg = rms[lo:hi]
+        smooth = np.convolve(seg, np.ones(10) / 10, mode="same") if seg.size >= 10 else seg
+        end = lo + int(np.argmin(smooth)) + 3
+    x = x[start * win : end * win]
+    if len(x) < 3 * SOVITS_REF_SR:
+        raise ValueError(f"목소리 부분이 {len(x) / SOVITS_REF_SR:.1f}초라 짧아요 (3초 이상 필요)")
+    peak = float(np.abs(x).max())
+    if peak > 0:
+        x = x * (0.9 / peak)
+    return x
+
+
+def _wav_bytes(x: np.ndarray, sr: int) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes())
+    return buf.getvalue()
+
+
 async def _synthesize_audio(
     text: str, cfg: dict[str, Any], emotion: str = "neutral"
 ) -> tuple[bytes, str]:
@@ -595,6 +727,50 @@ async def _synthesize_audio(
         return b"", "audio/wav"
 
     engine = str(cfg.get("tts_engine") or "supertonic").lower()
+    if engine == "sovits":
+        # tools/GPT-SoVITS (run_api.py, v2, fp32): voice cloned from ref/voice.wav. ~1.0x real time
+        # on the 1660 Super, so it shares the GPU only in API mode; when it is down, Supertonic speaks.
+        vid = _sovits_voice_id(cfg)
+        try:
+            body = {
+                "text": text,
+                "text_lang": "ko",
+                "ref_audio_path": str(SOVITS_REF_DIR / f"{vid}.wav"),
+                "prompt_text": (SOVITS_REF_DIR / f"{vid}.txt").read_text(encoding="utf-8").strip(),
+                "prompt_lang": "ko",
+                "text_split_method": "cut5",
+                "batch_size": 1,
+                "media_type": "wav",
+                "streaming_mode": False,
+                "speed_factor": float(cfg.get("sovits_speed") or 1.0) * _EMOTION_SPEED_MULT.get(emotion, 1.0),
+            }
+            timeout = aiohttp.ClientTimeout(total=30)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    str(cfg.get("sovits_url") or "http://127.0.0.1:9880") + "/tts", json=body
+                ) as resp:
+                    if resp.status == 200:
+                        return await resp.read(), "audio/wav"
+                    print(f"[deepsiki] GPT-SoVITS HTTP {resp.status}: {(await resp.text())[:200]}; using Supertonic")
+        except Exception as exc:
+            print(f"[deepsiki] GPT-SoVITS unavailable ({exc!r}); using Supertonic")
+        engine = "supertonic"
+    if engine == "qwen":
+        # tools/qwen_tts/server.py (0.6B Base, cloned voice). It needs the GPU the local 26B uses,
+        # so it runs only when the LLM is on the API; when it is down, Supertonic speaks.
+        try:
+            timeout = aiohttp.ClientTimeout(total=30)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    str(cfg.get("qwen_tts_url") or "http://127.0.0.1:48921") + "/tts",
+                    json={"text": text},
+                ) as resp:
+                    if resp.status == 200:
+                        return await resp.read(), "audio/wav"
+                    print(f"[deepsiki] Qwen TTS HTTP {resp.status}; using Supertonic")
+        except Exception as exc:
+            print(f"[deepsiki] Qwen TTS unavailable ({exc}); using Supertonic")
+        engine = "supertonic"
     if engine == "supertonic":
         try:
             base_speed = float(cfg.get("supertonic_speed") or 1.08)
@@ -628,12 +804,40 @@ app.add_middleware(
 @app.on_event("startup")
 async def _on_startup() -> None:
     _init_db()
+    _monitor_agent.start(
+        alert_cb=lambda text, emo, act: _speak_proactive(text, emo, act, event_type="monitor"),
+        settings_getter=_load_settings,
+    )
     # Warm up STT, TTS and the LLM prompt cache in the background so the first reply is not
     # the slow one (first ONNX run ~2x slower; first LLM turn re-reads the ~900-token prompt).
     asyncio.create_task(asyncio.to_thread(_warmup_stt))
     asyncio.create_task(asyncio.to_thread(_warmup_tts))
     asyncio.create_task(asyncio.to_thread(_warmup_ocr))
     asyncio.create_task(_warmup_llm())
+    asyncio.create_task(_warmup_sovits())
+
+
+async def _warmup_sovits() -> None:
+    """GPT-SoVITS' first sentence takes ~8s (CUDA graphs, caches) vs ~2.3s after; pay it now."""
+    cfg = _load_settings()
+    if str(cfg.get("tts_engine") or "").lower() != "sovits":
+        return
+    url = str(cfg.get("sovits_url") or "http://127.0.0.1:9880") + "/docs"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as session:
+            for _ in range(60):  # the launcher starts it alongside the backend; loading takes ~20s
+                try:
+                    async with session.get(url) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    pass
+                await asyncio.sleep(2)
+        t = time.perf_counter()
+        await _synthesize_audio("안녕하세요.", cfg)
+        print(f"[deepsiki] GPT-SoVITS warmed in {round((time.perf_counter() - t) * 1000)}ms")
+    except Exception as exc:
+        print(f"[deepsiki] GPT-SoVITS warm-up skipped: {exc}")
 
 
 def _warmup_ocr() -> None:
@@ -740,6 +944,37 @@ class ChatRequest(BaseModel):
     screen_full: bool = False
     cursor_x: Optional[int] = None  # mouse position in full-resolution capture pixels
     cursor_y: Optional[int] = None
+    # Sent by the overlay when the user has been quiet for a while: 딥식이 speaks first.
+    proactive: bool = False
+    idle_min: int = 0
+
+
+# Saved as the "user" side of a turn 딥식이 started, so history keeps alternating
+# user/assistant for the chat template. Hidden from the chat history display.
+PROACTIVE_MARK = "(딥식이가 먼저 말을 걸었다)"
+
+
+_PROACTIVE_TOPICS = [
+    "지금 시간대나 요일에 어울리는 한마디",
+    "주인님이 하는 게임(명조, 엔드필드, 발로란트) 얘기",
+    "최근 대화에서 이어갈 만한 얘기",
+    "그래픽카드 방에 얹혀사는 네 요즘 근황",
+    "물 마시기나 스트레칭 같은 가벼운 챙김",
+    "갑자기 떠오른 쓸데없지만 귀여운 생각",
+]
+
+
+def _proactive_prompt(idle_min: int) -> str:
+    """Instruction for a turn 딥식이 starts. The minute count is left out on purpose: with it the
+    model kept saying "벌써 이십오 분이나 지났어요" (and got 40 minutes wrong as "한 시간")."""
+    import random
+
+    topic = random.choice(_PROACTIVE_TOPICS)
+    return (
+        "(주인님이 한동안 말이 없다. 네가 먼저 혼잣말하듯 가볍게 말을 건다. "
+        f"이번 화제: {topic}. 한두 문장으로 짧게. 자리를 비웠다고 탓하거나 몇 분 지났는지 "
+        "말하지 말고, 방금 한 얘기를 되풀이하지 않는다. 도구 태그는 쓰지 않는다.)"
+    )
 
 
 class MemoryRequest(BaseModel):
@@ -773,6 +1008,8 @@ async def tts_preview(req: TtsPreviewRequest):
     preview_cfg["tts_engine"] = req.engine or "supertonic"
     preview_cfg["supertonic_voice"] = req.voice or "F1"
     preview_cfg["supertonic_speed"] = req.speed or 1.08
+    if preview_cfg["tts_engine"] == "sovits":
+        preview_cfg["sovits_voice"] = req.voice
     t0 = time.perf_counter()
     audio_bytes, mime = await _synthesize_audio(req.text.strip(), preview_cfg, "happy")
     if not audio_bytes:
@@ -798,31 +1035,77 @@ async def _broadcast_proactive(event: dict[str, Any]) -> None:
         _proactive_clients.discard(q)
 
 
+async def _speak_proactive(
+    text: str,
+    emotion: str = "excited",
+    action: str = "bounce",
+    event_type: str = "reminder",
+) -> None:
+    cfg = _load_settings()
+    audio_b64, audio_mime = "", "audio/wav"
+    try:
+        audio_bytes, audio_mime = await _synthesize_audio(text, cfg, emotion)
+        if audio_bytes:
+            audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+    except Exception as exc:
+        print(f"[deepsiki/proactive] TTS warning: {exc}")
+    _save_message("assistant", text, emotion)
+    await _broadcast_proactive(
+        {
+            "type": event_type,
+            "text": text,
+            "emotion": emotion,
+            "action": action,
+            "audio_b64": audio_b64,
+            "audio_mime": audio_mime,
+        }
+    )
+
+
 def _schedule_timer(seconds: int, label: str) -> None:
     async def _run_timer() -> None:
         await asyncio.sleep(max(1, int(seconds)))
-        cfg = _load_settings()
         text = f"주인님! 아까 맞춰둔 {label} 시간 다 됐어요, 잊지 말고 확인하세요!"
-        audio_b64, audio_mime = "", "audio/wav"
-        try:
-            audio_bytes, audio_mime = await _synthesize_audio(text, cfg, "excited")
-            if audio_bytes:
-                audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
-        except Exception as exc:
-            print(f"[deepsiki/timer] TTS warning: {exc}")
-        _save_message("assistant", text, "excited")
-        await _broadcast_proactive(
-            {
-                "type": "reminder",
-                "text": text,
-                "emotion": "excited",
-                "action": "bounce",
-                "audio_b64": audio_b64,
-                "audio_mime": audio_mime,
-            }
-        )
+        await _speak_proactive(text, emotion="excited", action="bounce", event_type="reminder")
 
     asyncio.create_task(_run_timer())
+
+
+class MonitorWatchRequest(BaseModel):
+    kind: str = "process"  # "process" | "log"
+    target: str = ""
+
+
+@app.get("/api/monitor/status")
+async def get_monitor_status():
+    gpu, ram, ports, watches = await asyncio.gather(
+        asyncio.to_thread(monitor_agent.get_gpu_stats),
+        asyncio.to_thread(monitor_agent.get_ram_stats),
+        asyncio.to_thread(monitor_agent.get_listening_ports),
+        asyncio.to_thread(_monitor_agent.get_status_dict),
+    )
+    return {
+        "gpu": gpu,
+        "ram": ram,
+        "ports": ports[:12],
+        "watches": watches,
+    }
+
+
+@app.post("/api/monitor/watch")
+async def start_monitor_watch(req: MonitorWatchRequest):
+    kind = (req.kind or "process").strip().lower()
+    if kind == "log":
+        msg = await asyncio.to_thread(_monitor_agent.watch_log, req.target or "auto")
+    else:
+        msg = await asyncio.to_thread(_monitor_agent.watch_process, req.target)
+    return {"ok": True, "message": msg, "watches": _monitor_agent.get_status_dict()}
+
+
+@app.post("/api/monitor/stop")
+async def stop_monitor_watch(req: MonitorWatchRequest):
+    msg = await asyncio.to_thread(_monitor_agent.stop_watch, req.target)
+    return {"ok": True, "message": msg, "watches": _monitor_agent.get_status_dict()}
 
 
 @app.get("/api/events")
@@ -848,6 +1131,65 @@ async def proactive_events():
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.get("/api/voices")
+async def list_voices():
+    return {"voices": _sovits_voices(), "current": _sovits_voice_id(_load_settings())}
+
+
+@app.post("/api/voices/upload")
+async def upload_voice(file: UploadFile = File(...)):
+    """Make a GPT-SoVITS voice from any recording: trim to 3-9.5s, transcribe, select it."""
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="빈 파일이에요")
+    try:
+        x = await asyncio.to_thread(_prepare_sovits_ref, raw)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"소리를 읽지 못했어요: {exc}") from exc
+    x16 = np.interp(np.arange(0, len(x), SOVITS_REF_SR / 16000), np.arange(len(x)), x).astype(np.float32)
+    text = (await asyncio.to_thread(_transcribe_sync, _wav_bytes(x16, 16000))).strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="말소리를 알아듣지 못했어요. 말이 또렷한 부분으로 올려 주세요")
+    vid = f"u{int(time.time())}"
+    SOVITS_REF_DIR.mkdir(parents=True, exist_ok=True)
+    (SOVITS_REF_DIR / f"{vid}.wav").write_bytes(_wav_bytes(x, SOVITS_REF_SR))
+    (SOVITS_REF_DIR / f"{vid}.txt").write_text(text + "\n", encoding="utf-8")
+    idx = _sovits_index()
+    label = Path(file.filename or "").stem[:30] or "내 목소리"
+    idx[vid] = {"label": label}
+    (SOVITS_REF_DIR / "voices.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
+    _save_settings({"sovits_voice": vid})
+    return {"id": vid, "label": label, "text": text, "seconds": round(len(x) / SOVITS_REF_SR, 1)}
+
+
+class VoiceTextRequest(BaseModel):
+    text: str
+
+
+@app.post("/api/voices/{vid}/text")
+async def set_voice_text(vid: str, req: VoiceTextRequest):
+    """Fix the transcript of a voice (it must match the clip exactly)."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", vid) or not (SOVITS_REF_DIR / f"{vid}.wav").exists():
+        raise HTTPException(status_code=404, detail="no such voice")
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="empty text")
+    # GPT-SoVITS caches the reference by path; a changed transcript needs a fresh path.
+    new = f"u{int(time.time())}"
+    (SOVITS_REF_DIR / f"{new}.wav").write_bytes((SOVITS_REF_DIR / f"{vid}.wav").read_bytes())
+    (SOVITS_REF_DIR / f"{new}.txt").write_text(text + "\n", encoding="utf-8")
+    idx = _sovits_index()
+    idx[new] = idx.pop(vid, {"label": vid})
+    (SOVITS_REF_DIR / "voices.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
+    for ext in ("wav", "txt"):
+        (SOVITS_REF_DIR / f"{vid}.{ext}").unlink(missing_ok=True)
+    if _load_settings().get("sovits_voice") == vid:
+        _save_settings({"sovits_voice": new})
+    return {"id": new, "text": text}
 
 
 @app.get("/api/settings")
@@ -1178,6 +1520,20 @@ def _is_local_llm(cfg: dict[str, Any]) -> bool:
     return not (cfg.get("llm_mode") == "api" and cfg.get("api_llm_key"))
 
 
+def _apply_api_reasoning(cfg: dict[str, Any], payload: dict[str, Any]) -> None:
+    """API mode: reasoning effort, plus room for the hidden reasoning in max_tokens.
+
+    "off" disables thinking entirely. Reasoning tokens count toward max_tokens on DeepSeek, so
+    the spoken-reply budget gets extra headroom; otherwise long reasoning could cut the reply.
+    """
+    effort = str(cfg.get("api_reasoning_effort") or "low").lower()
+    if effort == "off":
+        payload["thinking"] = {"type": "disabled"}
+        return
+    payload["reasoning_effort"] = effort
+    payload["max_tokens"] = int(payload.get("max_tokens") or 110) + {"low": 400, "high": 1500}.get(effort, 4000)
+
+
 _prewarm_task: Optional[asyncio.Task] = None
 
 
@@ -1239,7 +1595,7 @@ def _time_note(now: Optional[time.struct_time] = None) -> str:
     )
     h12 = h % 12 or 12
     return (
-        f"[지금: {t.tm_mon}월 {t.tm_mday}일 {_WEEKDAYS_KO[t.tm_wday]}요일 {part} {h12}시 {t.tm_min}분"
+        f"[지금: {t.tm_year}년 {t.tm_mon}월 {t.tm_mday}일 {_WEEKDAYS_KO[t.tm_wday]}요일 {part} {h12}시 {t.tm_min}분"
         f" · {TURN_HINT}]"
     )
 
@@ -1248,14 +1604,16 @@ def _time_note(now: Optional[time.struct_time] = None) -> str:
 # they only live in the system prompt, but follows them right next to the user's words. Tested
 # over 10-turn conversations: replies with "?" 7 -> 3-4 of 10, ending in a question 3 -> 1,
 # "진짜" 4-6 -> 1. It is saved in history with the stamp, so the prompt cache is unaffected.
-TURN_HINT = "되묻지 말고 내 반응으로 시작해 평서문으로 끝내기, 진짜는 빼고"
+TURN_HINT = "되묻거나 '네, 주인님'으로 시작하지 말고 내 반응으로 시작해 평서문으로 끝내기, 진짜는 빼고"
 
 
 _browser_agent = browser_agent.BrowserAgentManager(DATA_DIR / "browser_profile")
+_monitor_agent = monitor_agent.TerminalMonitorManager(WORKSPACE_DIR, DATA_DIR)
 
 
 @app.on_event("shutdown")
 async def _on_shutdown() -> None:
+    await _monitor_agent.stop()
     await _browser_agent.close()
 
 
@@ -1268,7 +1626,7 @@ async def _call_llm_oneshot(
         api_key = "local-no-key"
     else:
         base_url = str(cfg.get("api_llm_url") or "https://api.deepseek.com/v1").rstrip("/")
-        model_id = str(cfg.get("api_llm_model") or "deepseek-chat")
+        model_id = str(cfg.get("api_llm_model") or "deepseek-flash")
         api_key = str(cfg.get("api_llm_key") or "")
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -1279,6 +1637,8 @@ async def _call_llm_oneshot(
         "max_tokens": max_tokens,
         "temperature": 0.2,
     }
+    if not _is_local_llm(cfg):
+        _apply_api_reasoning(cfg, payload)
     try:
         timeout = aiohttp.ClientTimeout(total=35)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -1290,6 +1650,61 @@ async def _call_llm_oneshot(
     except Exception as exc:
         print(f"[deepsiki/browser] LLM step error: {exc}")
         return ""
+
+
+# The user's everyday Brave profile, copied out of the default folder because Brave 158
+# (Chromium 136+) ignores --remote-debugging-port on the default profile. The taskbar shortcut
+# and start_deepsiki.ps1 start Brave with this folder and port 9222, so 딥식이 drives the same
+# window, logins and ad-block the user browses with.
+USER_BRAVE_DATA_DIR = r"C:\Users\melky\BraveDeepsiki"
+USER_BRAVE_CDP = "http://127.0.0.1:9222"
+
+
+def _user_brave_args() -> list[str]:
+    if Path(USER_BRAVE_DATA_DIR).is_dir():
+        return [f"--user-data-dir={USER_BRAVE_DATA_DIR}", "--remote-debugging-port=9222"]
+    return []
+
+
+def _user_brave_cdp_up() -> bool:
+    try:
+        import urllib.request
+
+        urllib.request.urlopen(f"{USER_BRAVE_CDP}/json/version", timeout=1).read()
+        return True
+    except Exception:
+        return False
+
+
+async def _ensure_user_brave() -> bool:
+    """Start the user's Brave with remote control on if needed; True once 9222 answers."""
+    if await asyncio.to_thread(_user_brave_cdp_up):
+        return True
+    exe = browser_agent.find_browser_executable()
+    if not exe or not _user_brave_args():
+        return False
+    import subprocess
+
+    subprocess.Popen([exe, *_user_brave_args()], close_fds=True)
+    for _ in range(40):
+        await asyncio.sleep(0.25)
+        if await asyncio.to_thread(_user_brave_cdp_up):
+            return True
+    return False
+
+
+def _open_in_user_browser(url: str) -> str:
+    """Open a URL as a new tab in the user's own Brave (their profile, logins and ad-block)."""
+    exe = browser_agent.find_browser_executable()
+    if exe:
+        import subprocess
+
+        subprocess.Popen([exe, *_user_brave_args(), url], close_fds=True)
+    elif os.name == "nt":
+        os.startfile(url)
+    else:
+        return f"브라우저를 찾지 못해 {url}을 열지 못했습니다."
+    return f"주인님 브라우저에서 {url} 페이지를 열었습니다."
 
 
 async def _execute_llm_tool(
@@ -1309,8 +1724,25 @@ async def _execute_llm_tool(
     if n in ("youtube_play", "browser_read", "browser_goal"):
         if not bool(cfg.get("browser_agent_enabled", True)):
             return "브라우저 에이전트 설정이 꺼져 있습니다."
+        if n == "youtube_play" and a:
+            global _last_youtube_query
+            _last_youtube_query = a
+            found = await browser_agent._fetch_first_youtube_video(a)
+            if found:
+                watch_url, vid_title = found
+                await asyncio.to_thread(_open_in_user_browser, watch_url)
+                return f"주인님 브라우저에서 유튜브 '{a}' 첫 번째 영상 '{vid_title}'을 틀었습니다."
+            search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(a)
+            await asyncio.to_thread(_open_in_user_browser, search_url)
+            return f"주인님 브라우저에서 유튜브 '{a}' 검색 결과를 열었습니다."
         mode = str(cfg.get("browser_agent_mode") or "dedicated").lower()
         cdp_url = str(cfg.get("browser_cdp_url") or "http://127.0.0.1:9222").strip()
+        # A plain address opens in the user's own Brave.
+        if n == "browser_goal" and browser_agent._is_safe_http_url(a):
+            return await asyncio.to_thread(_open_in_user_browser, a)
+        if mode != "cdp" and await _ensure_user_brave():
+            # Clicks and page reading go to the user's own Brave when it can be driven.
+            mode, cdp_url = "cdp", USER_BRAVE_CDP
         goal = (
             f"유튜브에서 {a} 틀어줘"
             if n == "youtube_play"
@@ -1322,10 +1754,10 @@ async def _execute_llm_tool(
                     goal,
                     mode=mode,
                     cdp_url=cdp_url,
-                    llm_call=lambda msgs: _call_llm_oneshot(cfg, msgs, max_tokens=90),
-                    max_steps=3,
+                    llm_call=lambda msgs: _call_llm_oneshot(cfg, msgs, max_tokens=110),
+                    max_steps=6,
                 ),
-                timeout=22.0,
+                timeout=45.0,
             )
         except asyncio.TimeoutError:
             return "브라우저 작업 시간이 초과되었습니다."
@@ -1341,27 +1773,249 @@ async def _execute_llm_tool(
         _schedule_timer(secs, label)
         return f"{secs}초 뒤 '{label}' 타이머를 설정했습니다."
 
+    if n == "sys_status":
+        if not bool(cfg.get("monitor_enabled", True)):
+            return "시스템 모니터링 설정이 꺼져 있습니다."
+        res = await asyncio.to_thread(monitor_agent.format_system_status, a or "all")
+        if "llama-server" in res:
+            res += " (llama-server.exe는 딥식이 자신이 돌아가는 프로그램이다)"
+        return res
+
+    if n == "terminal_watch":
+        if not bool(cfg.get("monitor_enabled", True)):
+            return "터미널 모니터링 설정이 꺼져 있습니다."
+        return await asyncio.to_thread(_monitor_agent.handle_tool_command, a or "status")
+
     if not bool(cfg.get("pc_control_enabled", True)):
-        return "PC·앱·마우스 조작 설정이 꺼져 있습니다."
+        return "PC·앱·미디어 조작 설정이 꺼져 있습니다."
 
     if n == "media":
-        return await asyncio.to_thread(tools_agent.media_control, a.lower())
+        alias_map = {
+            "up": "volume_up", "down": "volume_down", "mute": "volume_mute",
+            "next": "next_track", "prev": "prev_track",
+        }
+        act = alias_map.get(a.lower(), a.lower())
+        return await asyncio.to_thread(tools_agent.media_control, act)
+    if n == "launch_app" and a.strip().lower() in _GENERIC_BROWSER_WORDS:
+        # resolve_app_or_site("browser") web-searched the word and opened browser.samsung.com
+        return await _execute_llm_tool("browser_goal", "https://www.google.com", cfg, has_fresh_ocr)
     if n == "launch_app":
-        return await asyncio.to_thread(tools_agent.launch_safe_app, a)
-    if n == "mouse_wiggle":
-        return await asyncio.to_thread(tools_agent.mouse_wiggle)
-    if n == "mouse_scroll":
-        direction = "up" if "up" in a.lower() or "위" in a else "down"
-        return await asyncio.to_thread(tools_agent.mouse_scroll, direction, 6)
-    if n == "type_text":
-        return await asyncio.to_thread(tools_agent.type_text_korean, a)
-    if n == "click_text":
-        if not has_fresh_ocr and not _last_ocr_lines:
-            return f"화면에서 '{a}' 위치를 찾을 OCR 데이터가 없습니다."
-        _ok, info = await asyncio.to_thread(tools_agent.click_ocr_text, a, _last_ocr_lines)
+        kind, info, url = await asyncio.to_thread(tools_agent.resolve_app_or_site, a)
+        if kind == "url" and url:
+            await asyncio.to_thread(_open_in_user_browser, url)
+            return f"검색해서 찾은 '{info}'({url}) 페이지를 주인님 브라우저에서 열었습니다."
         return info
 
     return f"알 수 없는 도구: {n}"
+
+
+_TOOL_HINT_RE = re.compile(
+    r"(?:틀어|재생|유튜브|브라우저|페이지|사이트|검색|찾아|알아봐|날씨|뉴스|패치|주가|환율|"
+    r"볼륨|소리|시끄|음소거|다음\s*곡|이전\s*곡|멈춰|켜\s*줘|켜줘|열어|실행|"
+    r"gpu|vram|브이램|온도|cpu|램|ram|메모리|포트|리소스|사양|상태|"
+    r"터미널|프로세스|로그|감시|지켜봐|모니터|빌드|에러\s*뜨|끝나면\s*알려|"
+    r"타이머|알람|알려\s*줘)"
+    ,
+    re.IGNORECASE,
+)
+
+
+def _needs_tool_reminder(user_msg: str) -> bool:
+    return bool(_TOOL_HINT_RE.search(user_msg))
+
+
+async def _fallback_tool_if_missed(
+    user_msg: str, cfg: dict[str, Any], has_fresh_ocr: bool
+) -> Optional[tuple[str, str]]:
+    """Safety net: if the LLM replied verbally ('바로 틀어드릴게요') without emitting [TOOL:...],
+    catch clear explicit commands so the user is never left hanging."""
+    if bool(cfg.get("browser_agent_enabled", True)) and browser_agent.is_browser_agent_request(user_msg):
+        yt_q = browser_agent._extract_youtube_query(user_msg)
+        if yt_q:
+            res = await _execute_llm_tool("youtube_play", yt_q, cfg, has_fresh_ocr)
+            return "youtube_play", res
+        if browser_agent._PAGE_READ_RE.search(user_msg):
+            res = await _execute_llm_tool("browser_read", "", cfg, has_fresh_ocr)
+            return "browser_read", res
+        res = await _execute_llm_tool("browser_goal", user_msg, cfg, has_fresh_ocr)
+        return "browser_goal", res
+
+    loop = asyncio.get_running_loop()
+    pc_res = await asyncio.to_thread(
+        tools_agent.detect_and_run_pc_action,
+        user_msg,
+        pc_control_enabled=bool(cfg.get("pc_control_enabled", True)),
+        schedule_timer_cb=lambda secs, lbl: loop.call_soon_threadsafe(_schedule_timer, secs, lbl),
+    )
+    if pc_res:
+        return "pc_action", pc_res
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Pre-run tools: questions about the live state of the PC or the world are answered from a tool
+# run *before* the model speaks. Left to the model, the 26B answered "램 몇 퍼센트야" from an old
+# number in the history and "작업 관리자 확인해 줘" with an invented process list (2 of 10
+# command turns in testing). Running the tool first also saves the first LLM pass (~1-2s).
+# ---------------------------------------------------------------------------
+_last_youtube_query: str = ""
+
+# Only real requests for a reading. Teasing like "너 램 엄청 많이 잡아먹잖아" or "램 값이 얼만 줄
+# 알아?" re-ran the check every turn and the model repeated the same numbers 4 times in a row.
+_ASK_RE = re.compile(
+    r"(?:알려|확인|봐\s*줘|봐줘|보여|얼마나|몇\s*(?:퍼|%|기가|도|프로)|사용량|점유|체크|어느\s*정도)"
+)
+_NOT_STATUS_RE = re.compile(r"(?:값|가격|비싸|싸게|사야|살까|사고\s*싶|구매|얼만\s*줄)")
+# "램" only as its own word: 인스타그램/프로그램/텔레그램 must not read as a RAM question.
+_RAM_Q_RE = re.compile(r"(?:(?<![가-힣])램|(?<![a-z])ram(?![a-z])|메모리)", re.IGNORECASE)
+_GPU_Q_RE = re.compile(r"(?:gpu|vram|브이램|그래픽\s*카드|글카|그래픽\s*메모리)", re.IGNORECASE)
+_TEMP_Q_RE = re.compile(r"(?:온도|발열|뜨거)")
+_CPU_Q_RE = re.compile(r"(?:cpu|씨피유|시피유)", re.IGNORECASE)
+_PORT_Q_RE = re.compile(r"(?:(\d{2,5})\s*번?\s*포트|포트\s*(\d{2,5})|(\d{2,5})\s*번\s*포트)")
+_PROCS_Q_RE = re.compile(
+    r"(?:작업\s*관리자|무슨\s*(?:작업|프로그램|프로세스)|뭐(?:가)?\s*(?:돌아|실행|켜져)|"
+    r"(?:돌아가|실행\s*중인|켜져\s*있는)\s*(?:거|것|프로그램|프로세스))"
+)
+_OPEN_VERB_RE = re.compile(r"(?:열어|켜\s*줘|켜줘|켜\s*줄래|켜줄래|실행해|실행시켜|띄워|틀어|재생해|들어가)")
+_WEATHER_Q_RE = re.compile(r"날씨")
+_WEATHER_ASK_RE = re.compile(r"(?:알려|어때|어떻|검색|찾아|확인|봐\s*줘|봐줘|몇\s*도|\?)")
+_REPLAY_RE = re.compile(r"다시\s*(?:틀|재생|켜|들려)")
+_GENERIC_BROWSER_WORDS = {
+    "browser", "브라우저", "web", "웹", "인터넷", "brave", "브레이브", "chrome", "크롬", "",
+}
+# "브라우저에서 인스타그램 열어줄래?": the model picked launch_app|browser 2 of 3 times and the
+# site never opened. The site name is resolved and opened here instead.
+_BROWSER_OPEN_RE = re.compile(
+    r"브라우저(?:에서|로|에|를|좀)?\s*(.*?)\s*(?:좀\s*|한번\s*)?"
+    r"(?:열어|켜\s*줘|켜줘|켜\s*줄래|켜줄래|들어가|띄워|접속)"
+)
+_REPLAY_REF_RE = re.compile(r"(?:아까|방금|이전|전에|그거|그\s*(?:노래|곡|음악|영상))")
+
+
+# Sites asked for by their Korean names. The web lookup missed 제미나이/깃허브 and
+# resolve_app_or_site launches a local app when one matches (네이버 -> Whale), which is wrong when
+# the user said "브라우저에서".
+_KNOWN_SITES = {
+    "네이버": "https://www.naver.com", "구글": "https://www.google.com",
+    "유튜브": "https://www.youtube.com", "인스타": "https://www.instagram.com",
+    "인스타그램": "https://www.instagram.com", "제미나이": "https://gemini.google.com",
+    "재미나이": "https://gemini.google.com", "재미나": "https://gemini.google.com",
+    "챗지피티": "https://chatgpt.com", "chatgpt": "https://chatgpt.com",
+    "깃허브": "https://github.com", "github": "https://github.com",
+    "트위터": "https://x.com", "엑스": "https://x.com", "페이스북": "https://www.facebook.com",
+    "디스코드": "https://discord.com/app", "넷플릭스": "https://www.netflix.com",
+    "치지직": "https://chzzk.naver.com", "나무위키": "https://namu.wiki",
+    "구글 클래스룸": "https://classroom.google.com", "클래스룸": "https://classroom.google.com",
+    "쿠팡": "https://www.coupang.com", "지메일": "https://mail.google.com",
+}
+
+
+def _site_url(name: str) -> str:
+    """URL for a site name, without launching any local app."""
+    key = re.sub(r"\s+", " ", name.strip().lower())
+    if key in _KNOWN_SITES:
+        return _KNOWN_SITES[key]
+    if browser_agent._is_safe_http_url(key):
+        return key
+    if re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", key):
+        return f"https://{key}"
+    found = tools_agent.find_site_url_via_search(name)
+    if found:
+        return found[1]
+    return f"https://www.google.com/search?q={urllib.parse.quote(name)}"
+
+
+def _status_scope(msg: str) -> Optional[str]:
+    """sys_status scope for a live hardware question, or None."""
+    m = _PORT_Q_RE.search(msg)
+    if m and not _OPEN_VERB_RE.search(msg):
+        return f"port:{next(g for g in m.groups() if g)}"
+    if not _ASK_RE.search(msg):
+        return None
+    # An open/browse command ("브라우저에서 인스타그램 열어줘") is never a status question.
+    if (
+        _OPEN_VERB_RE.search(msg)
+        or _NOT_STATUS_RE.search(msg)
+        or browser_agent.is_browser_agent_request(msg)
+    ):
+        return None
+    if _PROCS_Q_RE.search(msg) and not _OPEN_VERB_RE.search(msg):
+        return "ram"  # CPU/RAM plus the top memory users
+    gpu = bool(_GPU_Q_RE.search(msg) or _TEMP_Q_RE.search(msg))
+    ram = bool(_RAM_Q_RE.search(msg) or _CPU_Q_RE.search(msg))
+    if gpu and ram:
+        return "all"
+    if gpu:
+        return "gpu"
+    if ram:
+        return "ram"
+    return None
+
+
+def _last_played_query() -> str:
+    """The last YouTube request: this run's last youtube_play, else the newest one in history."""
+    if _last_youtube_query:
+        return _last_youtube_query
+    for m in _get_recent_messages(40)[::-1]:
+        if m["role"] != "user" or _REPLAY_RE.search(m["content"]):
+            continue
+        q = browser_agent._extract_youtube_query(m["content"])
+        if q:
+            return q
+    return ""
+
+
+def _pretool_for(user_msg: str, cfg: dict[str, Any]) -> Optional[tuple[str, str]]:
+    msg = user_msg.strip()
+    m = _BROWSER_OPEN_RE.search(msg)
+    if m and bool(cfg.get("browser_agent_enabled", True)) and not re.search(r"(?:검색해서|로그인|찾아서)", msg):
+        site = re.sub(r"(?:^|\s)(?:좀|한번|창|에서|으로|로|을|를)(?=\s|$)", " ", m.group(1))
+        site = re.sub(r"[?!.,]+", " ", site).strip()
+        if not re.search(r"(?:다른|아무|네가|니가|알아서|원하는|재밌는|재미있는)", site):
+            return "open_site", site
+    if _REPLAY_RE.search(msg) and (
+        _REPLAY_REF_RE.search(msg) or not browser_agent._extract_youtube_query(msg)
+    ):
+        q = _last_played_query()
+        if q and bool(cfg.get("browser_agent_enabled", True)):
+            return "youtube_play", q
+    if bool(cfg.get("monitor_enabled", True)):
+        scope = _status_scope(msg)
+        if scope:
+            return "sys_status", scope
+    if (
+        bool(cfg.get("web_search_enabled", True))
+        and _WEATHER_Q_RE.search(msg)
+        and _WEATHER_ASK_RE.search(msg)
+    ):
+        q = re.sub(r"(?:좀|한번|검색해\s*줘|찾아\s*줘|알려\s*줘|알려줄래|어때|확인해\s*줘)", " ", msg)
+        return "web_search", re.sub(r"\s+", " ", re.sub(r"[?!.]+", " ", q)).strip()
+    return None
+
+
+async def _run_pretool(user_msg: str, cfg: dict[str, Any], has_fresh_ocr: bool) -> str:
+    """Tool context for the first LLM pass ("" when the message needs no pre-run tool)."""
+    pre = _pretool_for(user_msg, cfg)
+    if not pre:
+        return ""
+    name, arg = pre
+    try:
+        if name == "open_site":
+            if arg.lower() in _GENERIC_BROWSER_WORDS:
+                res = await _execute_llm_tool("browser_goal", "https://www.google.com", cfg, has_fresh_ocr)
+            else:
+                url = await asyncio.to_thread(_site_url, arg)
+                res = f"'{arg}' " + await _execute_llm_tool("browser_goal", url, cfg, has_fresh_ocr)
+        else:
+            res = await _execute_llm_tool(name, arg, cfg, has_fresh_ocr)
+    except Exception as exc:
+        res = f"실행 실패: {exc}"
+    print(f"[deepsiki/pretool] {name}({arg!r}) -> {res[:120]}")
+    return (
+        f"[도구 실행 완료 ({name}): {res}]\n"
+        "(도구는 이미 실행했으니 추가 도구 태그 없이 바로 [감정:행동] 대사로 자연스럽게 답해. "
+        "수치나 내용은 이 결과에 있는 것만 말해.)"
+    )
 
 
 def _build_llm_request(
@@ -1386,6 +2040,7 @@ def _build_llm_request(
         web_search_enabled=bool(cfg.get("web_search_enabled", True)),
         pc_control_enabled=bool(cfg.get("pc_control_enabled", True)),
         browser_agent_enabled=bool(cfg.get("browser_agent_enabled", True)),
+        monitor_enabled=bool(cfg.get("monitor_enabled", True)),
     )
     system_prompt += f"\n\n{tool_manual}"
     memories = _get_memories(10)
@@ -1396,8 +2051,13 @@ def _build_llm_request(
     messages.extend(_get_history_window())
 
     tnote = _time_note() if time_note is None else time_note
+    reminder = (
+        "[도구 필요시 [TOOL:이름|인자]만 출력]\n"
+        if (not tool_context and _needs_tool_reminder(user_msg))
+        else ""
+    )
     tool_block = f"{tool_context}\n" if tool_context else ""
-    user_text = f"{tnote}\n{tool_block}{user_msg}"
+    user_text = f"{tnote}\n{reminder}{tool_block}{user_msg}"
     if not image_b64 and ocr_text:
         # Text-only screen look: OCR read enough, so the screenshot was skipped for speed.
         anchor = f"맨 앞 창: {screen_note}. " if screen_note else ""
@@ -1440,7 +2100,7 @@ def _build_llm_request(
         api_key = "local-no-key"
     else:
         base_url = str(cfg.get("api_llm_url") or "https://api.deepseek.com/v1").rstrip("/")
-        model_id = str(cfg.get("api_llm_model") or "deepseek-chat")
+        model_id = str(cfg.get("api_llm_model") or "deepseek-flash")
         api_key = str(cfg.get("api_llm_key") or "")
 
     headers = {"Content-Type": "application/json"}
@@ -1455,6 +2115,8 @@ def _build_llm_request(
     }
     if _is_local_llm(cfg):
         payload["cache_prompt"] = True
+    else:
+        _apply_api_reasoning(cfg, payload)
     return f"{base_url}/chat/completions", headers, payload
 
 
@@ -1468,8 +2130,9 @@ async def chat(req: ChatRequest):
     t0 = time.perf_counter()
     screen_note, ocr_text, prompt_msg, image_b64 = await _screen_context(req, user_msg)
     tnote = _time_note()  # saved with the words below so the next turn's cache still matches
+    pre_ctx = await _run_pretool(user_msg, cfg, bool(req.screen_full))
     endpoint, headers, payload = _build_llm_request(
-        cfg, prompt_msg, image_b64, screen_note, ocr_text, "", time_note=tnote
+        cfg, prompt_msg, image_b64, screen_note, ocr_text, pre_ctx, time_note=tnote
     )
 
     try:
@@ -1490,7 +2153,7 @@ async def chat(req: ChatRequest):
     raw_reply = (
         data.get("choices", [{}])[0].get("message", {}).get("content") or ""
     )
-    tool_call = tools_agent.parse_tool_call(raw_reply)
+    tool_call = None if pre_ctx else tools_agent.parse_tool_call(raw_reply)
     if tool_call:
         tool_name, tool_arg = tool_call
         tool_res = await _execute_llm_tool(tool_name, tool_arg, cfg, bool(req.screen_full))
@@ -1507,6 +2170,7 @@ async def chat(req: ChatRequest):
                     data2 = await resp2.json()
                     raw_reply = data2.get("choices", [{}])[0].get("message", {}).get("content") or ""
     raw_reply, mem_facts = tools_agent.extract_memory_tags(raw_reply)
+    raw_reply = tools_agent.strip_tool_calls(raw_reply)
     for fact in mem_facts:
         _add_memory_dedup(fact)
     reply_text, emotion, action = _parse_reply(raw_reply)
@@ -1581,7 +2245,11 @@ def _pop_sentences(buf: str, final: bool) -> tuple[list[str], str]:
     out: list[str] = []
     start = 0
     for m in _SENTENCE_END_RE.finditer(buf):
-        piece = buf[start : m.end()].strip()
+        prefix = buf[start : m.end()]
+        # Never split inside an unclosed `[TOOL:...]` or `[MEM:...]` bracket
+        if prefix.count("[") > prefix.count("]"):
+            continue
+        piece = prefix.strip()
         if len(piece) >= MIN_SENTENCE_CHARS:
             out.append(piece)
             start = m.end()
@@ -1605,8 +2273,10 @@ def _pop_first_clause(buf: str) -> tuple[Optional[str], str]:
     if _SENTENCE_END_RE.search(buf):
         return None, buf
     m = _CLAUSE_BREAK_RE.search(buf)
-    if m and len(buf[: m.end()].strip()) >= FIRST_CLAUSE_MIN_CHARS:
-        return buf[: m.end()].strip(), buf[m.end() :]
+    if m:
+        head = buf[: m.end()]
+        if head.count("[") <= head.count("]") and len(head.strip()) >= FIRST_CLAUSE_MIN_CHARS:
+            return head.strip(), buf[m.end() :]
     return None, buf
 
 
@@ -1644,15 +2314,18 @@ async def chat_stream(req: ChatRequest):
     {"type":"done","text","emotion","action", timings...}    at the end
     {"type":"error","detail"}                                 if the LLM failed before any text
     """
-    user_msg = req.message.strip()
+    user_msg = PROACTIVE_MARK if req.proactive else req.message.strip()
     if not user_msg:
         raise HTTPException(status_code=400, detail="Empty message")
 
     cfg = _load_settings()
     screen_note, ocr_text, prompt_msg, image_b64 = await _screen_context(req, user_msg)
+    if req.proactive:
+        prompt_msg = _proactive_prompt(req.idle_min)
     tnote = _time_note()  # saved with the words below so the next turn's cache still matches
+    pre_ctx = "" if req.proactive else await _run_pretool(user_msg, cfg, bool(req.screen_full))
     endpoint, headers, payload = _build_llm_request(
-        cfg, prompt_msg, image_b64, screen_note, ocr_text, "", time_note=tnote
+        cfg, prompt_msg, image_b64, screen_note, ocr_text, pre_ctx, time_note=tnote
     )
     payload["stream"] = True
     t0 = time.perf_counter()
@@ -1668,6 +2341,7 @@ async def chat_stream(req: ChatRequest):
         "texts": [],
         "clause_chunks": 0,  # first-clause pieces spoken early; not counted as sentences
         "memories_added": [],
+        "inline_tool": None,
         "first_token_ms": None,
         "llm_ms": None,
         "first_audio_ms": None,
@@ -1698,7 +2372,11 @@ async def chat_stream(req: ChatRequest):
                 for fact in mem_facts:
                     if _add_memory_dedup(fact):
                         state["memories_added"].append(fact)
-                clean, _, _ = _parse_reply(part_no_mem)
+                inline_tc = tools_agent.parse_tool_call(part_no_mem)
+                if inline_tc and state.get("inline_tool") is None and not pre_ctx and not req.proactive:
+                    state["inline_tool"] = inline_tc
+                part_clean = tools_agent.strip_tool_calls(part_no_mem)
+                clean, _, _ = _parse_reply(part_clean)
                 if clean:
                     state["texts"].append(clean)
                     sentences.put_nowait(clean)
@@ -1731,6 +2409,13 @@ async def chat_stream(req: ChatRequest):
                         body += delta
                     flush(False)
                     if len(state["texts"]) - state["clause_chunks"] >= MAX_SPOKEN_SENTENCES:
+                        upper_body = body.upper()
+                        if allow_tool and "[TOOL" in upper_body and "]" not in body[upper_body.find("[TOOL") :]:
+                            continue
+                        if allow_tool and state.get("inline_tool") is None:
+                            tail_tc = tools_agent.parse_tool_call(body)
+                            if tail_tc:
+                                state["inline_tool"] = tail_tc
                         body = ""  # drop the unfinished rest; leaving the loop closes the LLM stream
                         break
             finally:
@@ -1745,8 +2430,24 @@ async def chat_stream(req: ChatRequest):
             return None
 
         try:
-            tool_call = await stream_pass(endpoint, headers, payload, allow_tool=True)
-            if tool_call:
+            tool_call = await stream_pass(
+                endpoint, headers, payload, allow_tool=not pre_ctx and not req.proactive
+            )
+            if not tool_call and state.get("inline_tool"):
+                # 딥식이 spoke her sentence first and appended [TOOL:...] at the end!
+                tool_name, tool_arg = state["inline_tool"]
+                tool_res = await _execute_llm_tool(tool_name, tool_arg, cfg, bool(req.screen_full))
+                if tool_name in ("web_search", "browser_read", "sys_status", "terminal_watch"):
+                    tool_ctx = (
+                        f"[도구 실행 완료 ({tool_name}): {tool_res}]\n"
+                        "(도구는 이미 실행했으니 추가 도구 태그 없이 바로 [감정:행동] 대사로 자연스럽게 답해.)"
+                    )
+                    ep2, hd2, pl2 = _build_llm_request(
+                        cfg, prompt_msg, None, screen_note, ocr_text, tool_ctx, time_note=tnote
+                    )
+                    pl2["stream"] = True
+                    await stream_pass(ep2, hd2, pl2, allow_tool=False)
+            elif tool_call:
                 tool_name, tool_arg = tool_call
                 tool_res = await _execute_llm_tool(tool_name, tool_arg, cfg, bool(req.screen_full))
                 tool_ctx = (
@@ -1758,6 +2459,11 @@ async def chat_stream(req: ChatRequest):
                 )
                 pl2["stream"] = True
                 await stream_pass(ep2, hd2, pl2, allow_tool=False)
+            elif not pre_ctx and not req.proactive:
+                # Safety net: if LLM promised verbally without emitting [TOOL:...], still run clear commands
+                fb = await _fallback_tool_if_missed(user_msg, cfg, bool(req.screen_full))
+                if fb:
+                    print(f"[deepsiki/tool-fallback] {fb[0]}: {fb[1][:120]}")
             state["llm_ms"] = elapsed_ms()
         except Exception as exc:  # keep whatever was already spoken
             state["error"] = str(exc)
@@ -1857,6 +2563,17 @@ async def chat_stream(req: ChatRequest):
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.middleware("http")
+async def _revalidate_page_files(request, call_next):
+    """Make the overlay check for a newer index.html / app.js every load (a cheap 304 when
+    unchanged). Without it Electron kept a stale app.js after updates."""
+    resp = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.endswith((".html", ".js", ".css")):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 @app.get("/")

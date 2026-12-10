@@ -14,14 +14,29 @@ if (Get-Process electron -ErrorAction SilentlyContinue) {
     Start-Sleep -Milliseconds 1500
 }
 
+# Settings decide what to start: in API mode (DeepSeek) the local LLM is skipped, which frees the
+# 6GB GPU for Qwen3-TTS (tools\qwen_tts) when the TTS engine is "qwen".
+$LlmMode = "local"; $TtsEngine = "supertonic"
+try {
+    $Cfg = Get-Content "$Root\deepsiki_app\data\settings.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($Cfg.llm_mode) { $LlmMode = [string]$Cfg.llm_mode }
+    if ($Cfg.tts_engine) { $TtsEngine = [string]$Cfg.tts_engine }
+} catch {}
+$UseLocalLlm = ($LlmMode -ne "api")
+
 # 1. Start Local LLM (Gemma 4 E4B) if not already healthy
 $LlamaProc = $null
-if (Test-Health "http://127.0.0.1:8080/health") {
+if (-not $UseLocalLlm) {
+    Write-Host "[1/3] API 모드 -> 로컬 LLM 생략" -ForegroundColor DarkGreen
+} elseif (Test-Health "http://127.0.0.1:8080/health") {
     Write-Host "[1/3] 로컬 LLM (Gemma 4 E4B) 이미 실행 중 -> 재사용" -ForegroundColor DarkGreen
 } else {
     $LlamaExe = "$Root\tools\llama.cpp\llama-server.exe"
-    $Gemma26BModel = "$Root\models\gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q4_K_M.gguf"
-    $Gemma26BMmproj = "$Root\models\gemma-4-26B-A4B-mmproj-F16.gguf"
+    # Big models live on F: (C: is short on space); the old folder is still checked as a fallback.
+    $BigModelDir = "F:\deepsiki_models"
+    if (-not (Test-Path "$BigModelDir\gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q4_K_M.gguf")) { $BigModelDir = "$Root\models" }
+    $Gemma26BModel = "$BigModelDir\gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q4_K_M.gguf"
+    $Gemma26BMmproj = "$BigModelDir\gemma-4-26B-A4B-mmproj-F16.gguf"
     $UncensoredModel = "$Root\models\gemma-4-E4B-it-ultra-uncensored-heretic-Q4_K_M.gguf"
     $BaseModel = "$Root\models\gemma-4-E4B-it-Q4_K_M.gguf"
     $GemmaMmproj = "$Root\models\gemma-4-E4B-mmproj-F16.gguf"
@@ -71,22 +86,56 @@ if (Test-Health "http://127.0.0.1:8080/health") {
     $LlamaProc = Start-Process -FilePath $LlamaExe -ArgumentList $LlamaArgs -WorkingDirectory "$Root\tools\llama.cpp" -WindowStyle Hidden -PassThru
 }
 
-# 2. Start Deepsiki Unified Backend if not already healthy
-$AppProc = $null
-if (Test-Health "http://127.0.0.1:48920/health") {
-    Write-Host "[2/3] 딥식이 백엔드 이미 실행 중 -> 재사용" -ForegroundColor DarkGreen
-} else {
-    Write-Host "[2/3] 딥식이 백엔드 시작 -> http://127.0.0.1:48920" -ForegroundColor Green
-    $AppProc = Start-Process -FilePath "$Root\voice_bridge\.venv\Scripts\python.exe" -ArgumentList @(
-        "$Root\deepsiki_app\backend\app.py"
-    ) -WorkingDirectory "$Root\deepsiki_app\backend" -WindowStyle Hidden -PassThru
+# 1.5. Qwen3-TTS server (:48921) -- only in API mode, it needs the GPU the local LLM would use.
+$QwenProc = $null
+$QwenPy = "$Root\tools\qwen_tts\.venv\Scripts\python.exe"
+if ($TtsEngine -eq "qwen" -and -not $UseLocalLlm -and (Test-Path $QwenPy)) {
+    if (Test-Health "http://127.0.0.1:48921/health") {
+        Write-Host "[1.5/3] Qwen TTS 이미 실행 중 -> 재사용" -ForegroundColor DarkGreen
+    } else {
+        Write-Host "[1.5/3] Qwen TTS 시작 -> http://127.0.0.1:48921" -ForegroundColor Green
+        $QwenProc = Start-Process -FilePath $QwenPy -ArgumentList @("$Root\tools\qwen_tts\server.py") `
+            -WorkingDirectory "$Root\tools\qwen_tts" -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput "$Root\tools\qwen_tts\server.log" -RedirectStandardError "$Root\tools\qwen_tts\server.err.log"
+    }
 }
+
+# 1.6. GPT-SoVITS server (:9880) -- same rule: API mode only, it needs the GPU.
+$SovitsProc = $null
+$SovitsPy = "$Root\tools\GPT-SoVITS\.venv\Scripts\python.exe"
+if ($TtsEngine -eq "sovits" -and -not $UseLocalLlm -and (Test-Path $SovitsPy)) {
+    try { $null = Invoke-WebRequest "http://127.0.0.1:9880/docs" -UseBasicParsing -TimeoutSec 1; $SovitsUp = $true } catch { $SovitsUp = $false }
+    if ($SovitsUp) {
+        Write-Host "[1.6/3] GPT-SoVITS 이미 실행 중 -> 재사용" -ForegroundColor DarkGreen
+    } else {
+        Write-Host "[1.6/3] GPT-SoVITS 시작 -> http://127.0.0.1:9880" -ForegroundColor Green
+        $SovitsProc = Start-Process -FilePath $SovitsPy -ArgumentList @("run_api.py") `
+            -WorkingDirectory "$Root\tools\GPT-SoVITS" -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput "$Root\tools\GPT-SoVITS\server.log" -RedirectStandardError "$Root\tools\GPT-SoVITS\server.err.log"
+    }
+}
+
+# 2. Always restart Deepsiki Unified Backend on the user's real interactive desktop
+#    (reusing a background/stale backend from another desktop hides browser & app windows!)
+$OldBackends = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*deepsiki_app*app.py*" }
+if ($OldBackends) {
+    Write-Host "[2/3] 기존 딥식이 백엔드 정리 중..." -ForegroundColor Yellow
+    foreach ($p in $OldBackends) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 600
+}
+Write-Host "[2/3] 딥식이 백엔드 시작 -> http://127.0.0.1:48920" -ForegroundColor Green
+$AppProc = Start-Process -FilePath "$Root\voice_bridge\.venv\Scripts\python.exe" -ArgumentList @(
+    "$Root\deepsiki_app\backend\app.py"
+) -WorkingDirectory "$Root\deepsiki_app\backend" -WindowStyle Hidden -PassThru
 
 # Wait until BOTH local LLM and backend are genuinely ready
 Write-Host "로컬 LLM & 백엔드 준비 대기 중..." -ForegroundColor Yellow
 $ready = $false
-for ($i = 0; $i -lt 90; $i++) {
-    if ((Test-Health "http://127.0.0.1:8080/health") -and (Test-Health "http://127.0.0.1:48920/health")) {
+for ($i = 0; $i -lt 180; $i++) {  # the 26B loads from F: (HDD) in ~1m50s
+    if (((-not $UseLocalLlm) -or (Test-Health "http://127.0.0.1:8080/health")) -and (Test-Health "http://127.0.0.1:48920/health")) {
         Write-Host "준비 완료! (${i}초)" -ForegroundColor Green
         $ready = $true
         break
@@ -95,6 +144,33 @@ for ($i = 0; $i -lt 90; $i++) {
 }
 if (-not $ready) {
     Write-Host "경고: 백엔드 응답이 지연되고 있습니다. 오버레이가 자동 재연결을 시도합니다." -ForegroundColor Yellow
+}
+
+# 2.5. Auto-launch Brave with CDP (9222) if no Brave is running yet, so Deepsiki can directly
+# control the user's own visible Brave window with full login & ad-blocking!
+$CdpReady = $false
+try {
+    $null = Invoke-RestMethod "http://127.0.0.1:9222/json/version" -TimeoutSec 1
+    $CdpReady = $true
+} catch {
+    $CdpReady = $false
+}
+if (-not $CdpReady -and -not (Get-Process brave -ErrorAction SilentlyContinue)) {
+    $BraveCandidates = @(
+        "$env:ProgramFiles\BraveSoftware\Brave-Origin\Application\brave.exe",
+        "$env:LOCALAPPDATA\BraveSoftware\Brave-Origin\Application\brave.exe",
+        "$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe",
+        "$env:LOCALAPPDATA\BraveSoftware\Brave-Browser\Application\brave.exe"
+    )
+    $BraveExe = $BraveCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($BraveExe) {
+        Write-Host "[2.5/3] Brave Origin (CDP 9222 연동) 실행 -> 본인 창 실시간 조작 가능" -ForegroundColor Green
+        # Brave 158 (Chromium 136+) ignores --remote-debugging-port on its default profile, so the
+        # everyday profile was copied to C:\Users\melky\BraveDeepsiki (the taskbar shortcut uses it too).
+        Start-Process -FilePath $BraveExe -ArgumentList @(
+            '--user-data-dir="C:\Users\melky\BraveDeepsiki"', "--remote-debugging-port=9222"
+        )
+    }
 }
 
 # 3. Launch Transparent Desktop Overlay
@@ -113,5 +189,7 @@ try {
     if ($elapsed -ge 4 -and -not (Get-Process electron -ErrorAction SilentlyContinue)) {
         if ($AppProc -and !$AppProc.HasExited) { Stop-Process -Id $AppProc.Id -Force -ErrorAction SilentlyContinue }
         if ($LlamaProc -and !$LlamaProc.HasExited) { Stop-Process -Id $LlamaProc.Id -Force -ErrorAction SilentlyContinue }
+        if ($QwenProc -and !$QwenProc.HasExited) { Stop-Process -Id $QwenProc.Id -Force -ErrorAction SilentlyContinue }
+        if ($SovitsProc -and !$SovitsProc.HasExited) { Stop-Process -Id $SovitsProc.Id -Force -ErrorAction SilentlyContinue }
     }
 }

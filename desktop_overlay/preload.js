@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld("deepsikiOverlay", {
   captureThumbBytes: () => ipcRenderer.invoke("overlay:capture-thumb-bytes"),
   onBubbleToggle: (cb) => ipcRenderer.on("overlay:set-bubble-visible", (_e, visible) => cb(Boolean(visible))),
   onScreenLookTrigger: (cb) => ipcRenderer.on("overlay:trigger-screen-look", () => cb()),
+  onPushToTalk: (cb) => ipcRenderer.on("overlay:push-to-talk", (_e, opts) => cb(opts)),
+  onPushToTalkRelease: (cb) => ipcRenderer.on("overlay:push-to-talk-release", () => cb()),
 });
 
 window.addEventListener("DOMContentLoaded", () => {

@@ -1,12 +1,13 @@
-"""Deepsiki Desktop Agent Tools (Web Search, PC/App/Media Control, OCR Mouse/Keyboard, Timers, Auto-Memory).
+"""Deepsiki Core Desktop Agent Tools (Slim & High-Accuracy).
 
-Designed to work cleanly on Windows with zero VRAM overhead and strict safety guardrails:
+Zero VRAM overhead and strict safety guardrails:
   - Free real-time web search via `ddgs` (DuckDuckGo)
-  - Safe allowlisted Windows app launching, YouTube & browser search
-  - Pure Win32 media/volume controls (no extra dependencies)
-  - OCR-coordinate screen clicking, scrolling, and Korean text input with dangerous-action blocklist
+  - Pure Win32 media/volume controls
+  - Safe allowlisted Windows app launching & quick URL open
+  - Dangerous-click target guard (shared with browser_agent)
   - Natural Korean timer parsing ("10분 뒤에 알려줘")
   - Automatic [MEM:...] long-term memory tag extraction
+  - Compact LLM `[TOOL:name|arg]` parser & slim prompt spec
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import time
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 # ---------------------------------------------------------------------------
 # 1. Real-Time Web Search (ddgs / DuckDuckGo, free, 0GB VRAM)
@@ -46,7 +47,6 @@ def extract_web_search_query(user_msg: str) -> Optional[str]:
     msg = user_msg.strip()
     if not msg:
         return None
-    # Don't run backend web search if user explicitly asked to open a browser/YouTube
     if re.search(r"(유튜브|브라우저|크롬|네이버|구글).*(열어|켜|틀어)", msg):
         return None
     if not (_WEB_SEARCH_EXPLICIT_RE.search(msg) or _WEB_SEARCH_LIVE_RE.search(msg)):
@@ -99,7 +99,7 @@ def web_search_sync(query: str, max_results: int = 4) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 2. Win32 Media, Volume, Mouse & Keyboard Helpers (Windows only, ctypes)
+# 2. Win32 Media & Volume Controls + Shared Click Safety Guard
 # ---------------------------------------------------------------------------
 _VK_VOLUME_MUTE = 0xAD
 _VK_VOLUME_DOWN = 0xAE
@@ -108,289 +108,259 @@ _VK_MEDIA_NEXT = 0xB0
 _VK_MEDIA_PREV = 0xB1
 _VK_MEDIA_PLAY_PAUSE = 0xB3
 _KEYEVENTF_KEYUP = 0x0002
-_MOUSEEVENTF_LEFTDOWN = 0x0002
-_MOUSEEVENTF_LEFTUP = 0x0004
-_MOUSEEVENTF_WHEEL = 0x0800
-
-# Safety blocklist: refuse to click UI elements matching destructive/financial terms
-DANGEROUS_CLICK_KEYWORDS = (
-    "삭제", "제거", "포맷", "초기화", "결제", "구매", "송금", "이체", "주문",
-    "종료", "다시 시작", "로그아웃", "탈퇴", "승인", "허용",
-    "delete", "remove", "format", "reset", "pay", "purchase", "buy",
-    "checkout", "transfer", "shutdown", "restart", "uninstall",
-)
 
 
-def _set_dpi_aware() -> None:
-    if os.name != "nt":
-        return
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
-def _tap_vk(vk: int, times: int = 1, delay: float = 0.03) -> None:
+def _send_vk(vk: int, repeat: int = 1) -> None:
     if os.name != "nt":
         return
     user32 = ctypes.windll.user32
-    for _ in range(max(1, times)):
+    for _ in range(max(1, repeat)):
         user32.keybd_event(vk, 0, 0, 0)
+        time.sleep(0.015)
         user32.keybd_event(vk, 0, _KEYEVENTF_KEYUP, 0)
-        if times > 1:
-            time.sleep(delay)
+        time.sleep(0.015)
 
 
 def media_control(action: str) -> str:
-    """Execute Windows volume or media playback controls."""
-    if os.name != "nt":
-        return "Windows 환경에서만 지원됨"
     if action == "volume_up":
-        _tap_vk(_VK_VOLUME_UP, times=5)
-        return "시스템 볼륨을 높였습니다 (+10%)."
+        _send_vk(_VK_VOLUME_UP, repeat=5)
+        return "시스템 볼륨을 올렸습니다."
     if action == "volume_down":
-        _tap_vk(_VK_VOLUME_DOWN, times=5)
-        return "시스템 볼륨을 낮췄습니다 (-10%)."
+        _send_vk(_VK_VOLUME_DOWN, repeat=5)
+        return "시스템 볼륨을 내렸습니다."
     if action == "volume_mute":
-        _tap_vk(_VK_VOLUME_MUTE, times=1)
-        return "시스템 음소거를 토글했습니다."
+        _send_vk(_VK_VOLUME_MUTE, repeat=1)
+        return "시스템 음소거를 전환했습니다."
     if action == "play_pause":
-        _tap_vk(_VK_MEDIA_PLAY_PAUSE, times=1)
+        _send_vk(_VK_MEDIA_PLAY_PAUSE, repeat=1)
         return "미디어 재생/일시정지를 눌렀습니다."
     if action == "next_track":
-        _tap_vk(_VK_MEDIA_NEXT, times=1)
-        return "다음 곡/영상으로 넘겼습니다."
+        _send_vk(_VK_MEDIA_NEXT, repeat=1)
+        return "다음 곡으로 넘겼습니다."
     if action == "prev_track":
-        _tap_vk(_VK_MEDIA_PREV, times=1)
-        return "이전 곡/영상으로 돌아갔습니다."
+        _send_vk(_VK_MEDIA_PREV, repeat=1)
+        return "이전 곡으로 돌렸습니다."
     return ""
 
 
-def mouse_scroll(direction: str = "down", steps: int = 6) -> str:
-    """Scroll the mouse wheel up or down at screen center (away from Deepsiki's dock)."""
-    if os.name != "nt":
-        return "Windows 환경에서만 지원됨"
-    _set_dpi_aware()
-    user32 = ctypes.windll.user32
-    sw = user32.GetSystemMetrics(0)
-    sh = user32.GetSystemMetrics(1)
-    if sw > 200 and sh > 200:
-        user32.SetCursorPos(sw // 2, sh // 2)
-        time.sleep(0.04)
-    delta = 120 * max(1, min(15, int(steps)))
-    if direction == "down":
-        delta = -delta
-    user32.mouse_event(_MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
-    return "화면 중앙에서 위로 스크롤했습니다." if direction == "up" else "화면 중앙에서 아래로 스크롤했습니다."
-
-
-def mouse_wiggle() -> str:
-    """Move the mouse cursor in a smooth visible circle so the user can see live control."""
-    if os.name != "nt":
-        return "Windows 환경에서만 지원됨"
-    import math
-
-    _set_dpi_aware()
-    user32 = ctypes.windll.user32
-    sw = user32.GetSystemMetrics(0) or 1920
-    sh = user32.GetSystemMetrics(1) or 1080
-    cx, cy = sw // 2, sh // 2
-    radius = 120
-    for i in range(25):
-        angle = (2 * math.pi * i) / 24
-        x = int(cx + math.cos(angle) * radius)
-        y = int(cy + math.sin(angle) * radius)
-        user32.SetCursorPos(x, y)
-        time.sleep(0.02)
-    return "화면 중앙에서 마우스 커서를 부드럽게 한 바퀴 움직였습니다."
-
-
-def type_text_korean(text: str) -> str:
-    """Type Unicode/Korean text cleanly into the focused window via clipboard + Ctrl+V."""
-    if os.name != "nt":
-        return "Windows 환경에서만 지원됨"
-    clean = text.strip()
-    if not clean:
-        return ""
-    if len(clean) > 200:
-        clean = clean[:200]
-    try:
-        # Copy UTF-16 text to Windows clipboard via PowerShell (zero external deps, reliable Unicode)
-        subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value $input"],
-            input=clean.encode("utf-8"),
-            timeout=3,
-            check=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        time.sleep(0.05)
-        user32 = ctypes.windll.user32
-        vk_ctrl = 0x11
-        vk_v = 0x56
-        user32.keybd_event(vk_ctrl, 0, 0, 0)
-        user32.keybd_event(vk_v, 0, 0, 0)
-        user32.keybd_event(vk_v, 0, _KEYEVENTF_KEYUP, 0)
-        user32.keybd_event(vk_ctrl, 0, _KEYEVENTF_KEYUP, 0)
-        return f"현재 커서 위치에 '{clean}'를 입력했습니다."
-    except Exception as exc:
-        return f"텍스트 입력 실패: {exc}"
+# Safety blocklist: never auto-click destructive/payment/power targets (shared with browser_agent)
+_DANGEROUS_CLICK_RE = re.compile(
+    r"(?:삭제|제거|초기화|포맷|결제|구매|송금|이체|주문|탈퇴|종료|다시\s*시작|"
+    r"delete|remove|format|pay|purchase|buy|checkout|transfer|shutdown|restart)",
+    re.IGNORECASE,
+)
 
 
 def is_dangerous_click_target(text: str) -> bool:
-    low = text.lower()
-    return any(kw in low for kw in DANGEROUS_CLICK_KEYWORDS)
-
-
-def click_screen_xy(x: int, y: int) -> None:
-    if os.name != "nt":
-        return
-    _set_dpi_aware()
-    user32 = ctypes.windll.user32
-    user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.05)
-    user32.mouse_event(_MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-    time.sleep(0.03)
-    user32.mouse_event(_MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-
-
-def click_ocr_text(
-    target: str,
-    ocr_lines: list[tuple[int, int, int, int, str]],
-    dry_run: bool = False,
-) -> tuple[bool, str]:
-    """Find `target` in OCR bounding boxes and left-click its center safely."""
-    clean = target.strip()
-    if not clean:
-        return False, "클릭할 대상을 찾지 못했습니다."
-    if is_dangerous_click_target(clean):
-        return False, f"안전상 '{clean}' 같은 위험/결제/삭제 버튼은 자동으로 누르지 않도록 차단했습니다."
-
-    low_target = clean.lower()
-    best: Optional[tuple[int, int, int, int, str, int]] = None  # (x, y, w, h, text, score)
-    for x, y, w, h, txt in ocr_lines:
-        low_txt = txt.lower()
-        if low_target == low_txt:
-            score = 100
-        elif low_target in low_txt:
-            score = 80 - min(30, abs(len(low_txt) - len(low_target)))
-        elif low_txt in low_target and len(low_txt) >= 2:
-            score = 50
-        else:
-            continue
-        if best is None or score > best[5]:
-            best = (x, y, w, h, txt, score)
-
-    if best is None:
-        return False, f"화면에서 '{clean}' 글자를 찾지 못했습니다."
-
-    x, y, w, h, matched, _ = best
-    if is_dangerous_click_target(matched):
-        return False, f"안전상 '{matched}' 버튼 클릭은 차단했습니다."
-
-    cx, cy = x + w // 2, y + h // 2
-    if not dry_run:
-        click_screen_xy(cx, cy)
-    return True, f"화면의 '{matched}' 위치({cx}, {cy})를 클릭했습니다."
+    return bool(_DANGEROUS_CLICK_RE.search(text or ""))
 
 
 # ---------------------------------------------------------------------------
-# 3. Safe Allowlisted App Launcher & YouTube / Browser Control
+# 3. Dynamic App & Website Resolver (Start Menu Scan + Live Web Search, No Hardcoding!)
 # ---------------------------------------------------------------------------
-_APP_ALIASES: dict[str, tuple[str, list[str]]] = {
-    "메모장": ("메모장", ["notepad.exe"]),
-    "notepad": ("메모장", ["notepad.exe"]),
-    "계산기": ("계산기", ["calc.exe"]),
-    "calc": ("계산기", ["calc.exe"]),
-    "그림판": ("그림판", ["mspaint.exe"]),
-    "탐색기": ("파일 탐색기", ["explorer.exe"]),
-    "파일 탐색기": ("파일 탐색기", ["explorer.exe"]),
-    "크롬": ("Chrome", [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        "chrome.exe",
-    ]),
-    "chrome": ("Chrome", [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        "chrome.exe",
-    ]),
-    "브레이브": ("Brave", [
-        r"C:\Program Files\BraveSoftware\Brave-Origin\Application\brave.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Origin\Application\brave.exe"),
-        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"),
-        "brave.exe",
-    ]),
-    "brave": ("Brave", [
-        r"C:\Program Files\BraveSoftware\Brave-Origin\Application\brave.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Origin\Application\brave.exe"),
-        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"),
-        "brave.exe",
-    ]),
-    "엣지": ("Edge", [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        "msedge.exe",
-    ]),
-    "디스코드": ("Discord", [
-        os.path.expandvars(r"%LOCALAPPDATA%\Discord\Update.exe"),
-    ]),
-    "discord": ("Discord", [
-        os.path.expandvars(r"%LOCALAPPDATA%\Discord\Update.exe"),
-    ]),
-    "스팀": ("Steam", [
-        r"C:\Program Files (x86)\Steam\steam.exe",
-        r"C:\Program Files\Steam\steam.exe",
-    ]),
-    "steam": ("Steam", [
-        r"C:\Program Files (x86)\Steam\steam.exe",
-        r"C:\Program Files\Steam\steam.exe",
-    ]),
-    "카카오톡": ("카카오톡", [
-        r"C:\Program Files (x86)\Kakao\KakaoTalk\KakaoTalk.exe",
-        r"C:\Program Files\Kakao\KakaoTalk\KakaoTalk.exe",
-    ]),
-    "카톡": ("카카오톡", [
-        r"C:\Program Files (x86)\Kakao\KakaoTalk\KakaoTalk.exe",
-        r"C:\Program Files\Kakao\KakaoTalk\KakaoTalk.exe",
-    ]),
-    "스포티파이": ("Spotify", [
-        os.path.expandvars(r"%APPDATA%\Spotify\Spotify.exe"),
-    ]),
-    "vscode": ("VS Code", [
-        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe"),
-        "code",
-    ]),
-    "코드": ("VS Code", [
-        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe"),
-    ]),
+# Tiny Korean->English hint map ONLY for Windows built-ins/common names whose .exe/.lnk is English
+_KO_SEARCH_HINTS: dict[str, list[str]] = {
+    "메모장": ["notepad"],
+    "계산기": ["calc", "calculator"],
+    "그림판": ["mspaint", "paint"],
+    "탐색기": ["explorer"],
+    "파일 탐색기": ["explorer"],
+    "터미널": ["windows terminal", "wt"],
+    "브레이브": ["brave"],
+    "크롬": ["chrome", "google chrome"],
+    "엣지": ["microsoft edge", "msedge"],
+    "디스코드": ["discord"],
+    "스팀": ["steam"],
+    "카카오톡": ["kakaotalk"],
+    "카톡": ["kakaotalk"],
+    "스포티파이": ["spotify"],
+    "코드": ["visual studio code", "vscode"],
+    "vscode": ["visual studio code"],
+    "작업 관리자": ["taskmgr"],
 }
+
+_BUILTIN_SAFE_EXES: dict[str, tuple[str, str]] = {
+    "notepad": ("메모장", "notepad.exe"),
+    "calc": ("계산기", "calc.exe"),
+    "mspaint": ("그림판", "mspaint.exe"),
+    "explorer": ("파일 탐색기", "explorer.exe"),
+    "wt": ("Windows Terminal", "wt.exe"),
+    "taskmgr": ("작업 관리자", "taskmgr.exe"),
+}
+
+_BLOCKED_APP_RE = re.compile(
+    r"(?:uninstall|제거|삭제|uninst|setup|installer|regedit|diskpart|format|shutdown|bcdedit|powershell|cmd\.exe)",
+    re.IGNORECASE,
+)
+
+_start_menu_cache: tuple[float, list[tuple[str, Path]]] = (0.0, [])
+
+
+def _scan_start_menu_shortcuts() -> list[tuple[str, Path]]:
+    """Scan installed Windows Start Menu shortcuts (.lnk), cached for 5 minutes."""
+    global _start_menu_cache
+    now = time.time()
+    if _start_menu_cache[1] and (now - _start_menu_cache[0]) < 300.0:
+        return _start_menu_cache[1]
+
+    roots = [
+        Path(os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs")),
+        Path(os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs")),
+    ]
+    found: list[tuple[str, Path]] = []
+    for root in roots:
+        try:
+            if not root.exists():
+                continue
+            for lnk in root.rglob("*.lnk"):
+                stem = lnk.stem.strip()
+                if not stem or _BLOCKED_APP_RE.search(stem):
+                    continue
+                found.append((stem, lnk))
+        except Exception:
+            continue
+    _start_menu_cache = (now, found)
+    return found
+
+
+def find_installed_app(query: str) -> Optional[tuple[str, str]]:
+    """Find a locally installed Windows app (Start Menu .lnk or safe built-in exe).
+
+    Returns (display_name, path_or_exe) or None if not installed locally.
+    """
+    q = query.strip()
+    if not q or _BLOCKED_APP_RE.search(q):
+        return None
+    low = q.lower()
+    terms = [low] + _KO_SEARCH_HINTS.get(low, [])
+
+    # 1) Safe Windows built-ins
+    for t in terms:
+        if t in _BUILTIN_SAFE_EXES:
+            label, exe = _BUILTIN_SAFE_EXES[t]
+            resolved = shutil.which(exe) or exe
+            return label, resolved
+
+    # 2) Dynamic Start Menu shortcut search (finds ANY installed PC app automatically!)
+    shortcuts = _scan_start_menu_shortcuts()
+    best: Optional[tuple[int, str, Path]] = None
+    for stem, lnk in shortcuts:
+        s_low = stem.lower()
+        for t in terms:
+            if not t:
+                continue
+            if s_low == t:
+                score = 100
+            elif s_low.startswith(t):
+                score = 85 - min(20, len(s_low) - len(t))
+            elif t in s_low:
+                score = 70 - min(25, len(s_low) - len(t))
+            else:
+                continue
+            if best is None or score > best[0]:
+                best = (score, stem, lnk)
+    if best is not None:
+        return best[1], str(best[2])
+    return None
+
+
+_NON_OFFICIAL_HOSTS = (
+    "tistory.com", "blog.naver.com", "cafe.naver.com", "namu.wiki",
+    "wikipedia.org", "velog.io", "brunch.co.kr", "dop.kr", "kin.naver.com",
+)
+
+
+def find_site_url_via_search(query: str) -> Optional[tuple[str, str]]:
+    """Dynamically search the web (DuckDuckGo) for the official URL of any site/service.
+
+    Scores clean root/official domains above blogs/wikis, and falls back to Google search
+    so any arbitrary site name always opens cleanly without hardcoded mappings.
+    """
+    q = query.strip()
+    if not q:
+        return None
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        return f"{q} 검색", "https://www.google.com/search?q=" + urllib.parse.quote_plus(q)
+
+    best: Optional[tuple[int, str, str]] = None
+    try:
+        with DDGS() as ddgs:
+            results = list(ddgs.text(f"{q} 공식 홈페이지", region="kr-kr", max_results=5))
+            if not results:
+                results = list(ddgs.text(q, max_results=5))
+        for rank, r in enumerate(results):
+            href = str(r.get("href") or r.get("url") or "").strip()
+            title = str(r.get("title") or q).strip()
+            if not href.startswith(("http://", "https://")):
+                continue
+            parsed = urllib.parse.urlparse(href)
+            host = (parsed.netloc or "").lower()
+            path = (parsed.path or "").strip("/")
+            score = 50 - rank * 5
+            if any(bad in host for bad in _NON_OFFICIAL_HOSTS):
+                score -= 40
+            if not path or path in ("app", "ko", "kr", "ko-kr"):
+                score += 25  # root/official landing page
+            if best is None or score > best[0]:
+                best = (score, title[:60], href)
+    except Exception as exc:
+        print(f"[deepsiki/tools] site search error: {exc}")
+
+    if best and best[0] >= 20:
+        return best[1], best[2]
+    return f"{q} 구글 검색", "https://www.google.com/search?q=" + urllib.parse.quote_plus(q)
+
+
+def resolve_app_or_site(query: str) -> tuple[str, str, str]:
+    """Dynamically resolve ANY app or website without hardcoded lists.
+
+    Returns:
+      ("app", message, "")          -> launched a local installed PC app
+      ("url", title, "https://...") -> found official URL via live web search
+      ("none", error_message, "")   -> could not resolve
+    """
+    q = query.strip()
+    if not q:
+        return "none", "실행할 앱이나 사이트 이름을 알려주세요.", ""
+
+    # 1) Try locally installed PC app (Start Menu scan + safe built-ins)
+    local = find_installed_app(q)
+    if local:
+        label, target = local
+        try:
+            if target.lower().endswith(".lnk") and os.name == "nt":
+                os.startfile(target)
+            else:
+                si = None
+                if os.name == "nt":
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = 1  # SW_SHOWNORMAL
+                subprocess.Popen([target], startupinfo=si)
+            return "app", f"{label} 앱을 실행했습니다.", ""
+        except Exception as exc:
+            return "none", f"{label} 실행 중 오류: {exc}", ""
+
+    # 2) Not a local app -> search the web directly for its official URL!
+    found = find_site_url_via_search(q)
+    if found:
+        title, url = found
+        return "url", title, url
+
+    return "none", f"'{q}' 앱이나 웹사이트를 찾지 못했습니다.", ""
 
 
 def launch_safe_app(alias_key: str) -> str:
-    info = _APP_ALIASES.get(alias_key.lower())
-    if not info:
-        return ""
-    label, candidates = info
-    si = None
-    if os.name == "nt":
-        si = subprocess.STARTUPINFO()
-        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = 1  # SW_SHOWNORMAL (never inherit SW_HIDE from hidden backend)
-    for cand in candidates:
-        if cand.endswith("Discord\\Update.exe") and Path(cand).exists():
-            subprocess.Popen([cand, "--processStart", "Discord.exe"], startupinfo=si)
-            return f"{label} 앱을 실행했습니다."
-        if Path(cand).exists():
-            subprocess.Popen([cand], startupinfo=si)
-            return f"{label} 앱을 실행했습니다."
-        resolved = shutil.which(cand)
-        if resolved:
-            subprocess.Popen([resolved], startupinfo=si)
-            return f"{label} 앱을 실행했습니다."
-    return f"{label} 앱 실행 파일을 찾지 못했습니다."
+    kind, info, url = resolve_app_or_site(alias_key)
+    if kind == "app":
+        return info
+    if kind == "url" and url:
+        if os.name == "nt":
+            os.startfile(url)
+        return f"'{info}'({url}) 페이지를 열었습니다."
+    return info
 
 
 def open_youtube(query: str = "") -> str:
@@ -446,7 +416,6 @@ def parse_timer_request(user_msg: str) -> Optional[tuple[int, str]]:
             break
     if total <= 0 or total > 12 * 3600:
         return None
-    # Extract reminder label after "뒤에" / "후에"
     label = "타이머"
     m_lbl = re.search(r"(?:뒤에|후에)\s*(.+?)(?:라고\s*알려|알려|깨워|울려|$)", msg)
     if m_lbl:
@@ -471,14 +440,14 @@ def extract_memory_tags(text: str) -> tuple[str, list[str]]:
 
 
 # ---------------------------------------------------------------------------
-# 6. Unified Autonomous Tool Call Parser & Executor (called by LLM [TOOL:...])
+# 6. Slim Autonomous Tool Call Parser & Prompt Spec (~85 tokens)
 # ---------------------------------------------------------------------------
-_TOOL_CALL_RE = re.compile(r"^\s*\[TOOL\s*:\s*([a-zA-Z0-9_]+)(?:\s*\|\s*([^\]]*))?\]", flags=re.IGNORECASE)
+_TOOL_CALL_RE = re.compile(r"\[TOOL\s*:\s*([a-zA-Z0-9_]+)(?:\s*\|\s*([^\]]*))?\]", flags=re.IGNORECASE)
 
 
 def parse_tool_call(raw_text: str) -> Optional[tuple[str, str]]:
-    """Parse leading `[TOOL:name|arg]` emitted by the LLM. Returns (name, arg) or None."""
-    m = _TOOL_CALL_RE.match(raw_text.strip())
+    """Find `[TOOL:name|arg]` anywhere in LLM output (start or end). Returns (name, arg) or None."""
+    m = _TOOL_CALL_RE.search(raw_text)
     if not m:
         return None
     name = m.group(1).strip().lower()
@@ -486,58 +455,58 @@ def parse_tool_call(raw_text: str) -> Optional[tuple[str, str]]:
     return name, arg
 
 
+def strip_tool_calls(raw_text: str) -> str:
+    """Remove all `[TOOL:...]` tags so they are never spoken or shown in subtitles."""
+    cleaned = _TOOL_CALL_RE.sub("", raw_text)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def build_tool_prompt_block(
     *,
     web_search_enabled: bool = True,
     pc_control_enabled: bool = True,
     browser_agent_enabled: bool = True,
+    monitor_enabled: bool = True,
 ) -> str:
-    """Concise tool manual injected into SYSTEM_RULES_TEMPLATE so the LLM decides autonomously."""
-    lines: list[str] = []
+    """Ultra-compact (~85 tokens) core tool spec for fast prefill & high compliance."""
+    items: list[str] = []
     if web_search_enabled:
-        lines.append("- [TOOL:web_search|검색어] : 날씨, 뉴스, 최신 정보, 모르는 사실 검색")
+        items.append("[TOOL:web_search|검색어]")
     if browser_agent_enabled:
-        lines.append("- [TOOL:youtube_play|검색어] : Brave 브라우저에서 유튜브 검색 후 첫 영상 바로 재생")
-        lines.append("- [TOOL:browser_read|] : 현재 열린 브라우저 페이지 본문 읽기·요약")
-        lines.append("- [TOOL:browser_goal|목표] : Brave 브라우저에서 사이트 이동·클릭·검색·탐색")
+        items.extend([
+            "[TOOL:youtube_play|곡명]",
+            "[TOOL:browser_read|]",
+            "[TOOL:browser_goal|URL또는목표]",
+        ])
     if pc_control_enabled:
-        lines.append("- [TOOL:media|동작] : volume_up / volume_down / volume_mute / play_pause / next_track / prev_track")
-        lines.append("- [TOOL:launch_app|앱이름] : 메모장, 계산기, 브레이브, 크롬, 디스코드, 스팀, 카카오톡 등 실행")
-        lines.append("- [TOOL:mouse_wiggle|] : 마우스 커서를 화면 중앙에서 한 바퀴 움직여 보이기")
-        lines.append("- [TOOL:mouse_scroll|down 또는 up] : 화면 스크롤 내리기/올리기")
-        lines.append("- [TOOL:click_text|글자] : 화면 OCR에서 해당 글자 버튼 클릭 (위험 버튼 자동 차단)")
-        lines.append("- [TOOL:type_text|입력할 글자] : 현재 포커스된 입력창에 한글/텍스트 입력")
-    lines.append("- [TOOL:timer|초|내용] : 지정한 초 뒤에 사용자에게 알림 (예: 10분 뒤 라면 -> [TOOL:timer|600|라면])")
-
+        items.extend([
+            "[TOOL:media|volume_up/down/mute/play_pause/next/prev]",
+            "[TOOL:launch_app|앱]",
+        ])
+    if monitor_enabled:
+        items.extend([
+            "[TOOL:sys_status|gpu/ram/ports/port:번호/all]",
+            "[TOOL:terminal_watch|status/procs/watch_proc:이름/watch_log:경로/tail:경로/stop]",
+        ])
+    items.append("[TOOL:timer|초|내용]")
     return (
-        "# 직접 사용 가능한 도구 (필요할 때만 사용)\n"
-        "사용자의 요청을 처리하기 위해 도구가 필요하다고 판단하면, 대사 대신 **오직 도구 태그 하나만** 출력한다.\n"
-        "도구가 필요 없는 평범한 대화는 평소처럼 바로 [감정:행동] 대사로 답한다.\n"
-        + "\n".join(lines)
+        "# 도구 (필요시 태그 1개 출력, 일반 수다는 [감정:행동] 대사만)\n"
+        + " ".join(items)
     )
-
-
-def needs_screen_for_click(user_msg: str) -> bool:
-    return bool(re.search(r"(눌러\s*줘|눌러줘|클릭해\s*줘|클릭해줘|클릭해|눌러)", user_msg))
 
 
 def detect_and_run_pc_action(
     user_msg: str,
     *,
     pc_control_enabled: bool = True,
-    ocr_lines: Optional[list[tuple[int, int, int, int, str]]] = None,
     schedule_timer_cb: Optional[Callable[[int, str], None]] = None,
 ) -> Optional[str]:
-    """Match safe, unambiguous user commands and execute them immediately.
-
-    Returns a short Korean status string describing what was done (injected into
-    the LLM context so 딥식이 responds naturally), or None if no action matched.
-    """
+    """Fallback safety net for clear, unambiguous user commands if LLM skipped [TOOL:...]."""
     msg = user_msg.strip()
     if not msg:
         return None
 
-    # 1) Timer / Reminder (always safe, works even if pc_control_enabled is False)
+    # 1) Timer / Reminder
     timer = parse_timer_request(msg)
     if timer and schedule_timer_cb:
         secs, label = timer
@@ -566,7 +535,7 @@ def detect_and_run_pc_action(
     if re.search(r"(노래|음악|영상).*(멈춰|일시정지|재생해|틀어줘)$", msg) and "유튜브" not in msg:
         return media_control("play_pause")
 
-    # 3) YouTube / Browser Launch
+    # 3) YouTube / Quick Browser Launch
     m_yt = re.search(r"유튜브(?:에서|로)?\s*(.*?)\s*(?:틀어|검색|열어|켜|보여)", msg)
     if m_yt:
         q = re.sub(r"(?:좀|한번|영상|노래|음악)$", "", m_yt.group(1)).strip()
@@ -580,44 +549,11 @@ def detect_and_run_pc_action(
     if m_google:
         return open_browser_search("google", m_google.group(1))
 
-    # 4) Safe Allowlisted App Launcher
-    if re.search(r"(켜\s*줘|켜줘|열어\s*줘|열어줘|실행해\s*줘|실행해|띄워\s*줘|띄워줘)", msg):
-        low = msg.lower()
-        for alias in _APP_ALIASES:
-            if alias in low:
-                return launch_safe_app(alias)
-
-    # 5) Mouse Wiggle & Mouse Scroll
-    if re.search(r"(?:마우스|커서|한번|한\s*번).*(?:움직여|흔들어|돌려)", msg):
-        return mouse_wiggle()
-    if re.search(r"스크롤.*(내려|아래)", msg) or re.search(r"(화면|페이지).*(내려\s*줘|내려줘)", msg):
-        return mouse_scroll("down", steps=6)
-    if re.search(r"스크롤.*(올려|위)", msg) or re.search(r"(화면|페이지).*(올려\s*줘|올려줘)", msg):
-        return mouse_scroll("up", steps=6)
-
-    # 6) Korean Text Typing into Focused Input
-    m_type = re.search(
-        r"(?:여기에|검색창에|채팅창에)?\s*['\"“]?([^'\"“”]{1,80}?)['\"”]?\s*(?:라고|이라고)?\s*(?:쳐\s*줘|쳐줘|입력해\s*줘|입력해줘|타이핑해)",
-        msg,
-    )
-    if m_type:
-        text_to_type = m_type.group(1).strip()
-        if text_to_type:
-            return type_text_korean(text_to_type)
-
-    # 7) OCR-Coordinate Screen Click ("'구독' 눌러줘", "설정 버튼 클릭해줘")
-    if needs_screen_for_click(msg):
-        m_click = re.search(
-            r"(?:화면에서|저기|여기)?\s*['\"“]?([^'\"“”]{1,30}?)['\"”]?\s*(?:버튼|글자|메뉴|탭|링크)?\s*(?:좀\s*)?(?:눌러|클릭)",
-            msg,
-        )
-        if m_click:
-            target = m_click.group(1).strip()
-            target = re.sub(r"^(화면에서|저기|여기)\s*", "", target).strip()
-            if target:
-                if ocr_lines:
-                    _ok, info = click_ocr_text(target, ocr_lines)
-                    return info
-                return f"'{target}' 위치를 찾으려 했지만 화면 글자 인식 데이터가 아직 없었습니다."
+    # 4) Dynamic App Launcher (Start Menu + built-ins, no hardcoded paths!)
+    m_open = re.search(r"([가-힣a-zA-Z0-9\s._-]{1,24}?)\s*(?:앱|프로그램)?\s*(?:켜\s*줘|켜줘|열어\s*줘|열어줘|실행해\s*줘|실행해|띄워\s*줘|띄워줘)", msg)
+    if m_open:
+        cand = re.sub(r"^(?:딥식아|야|좀|지금|바로)\s*", "", m_open.group(1)).strip()
+        if cand and find_installed_app(cand):
+            return launch_safe_app(cand)
 
     return None

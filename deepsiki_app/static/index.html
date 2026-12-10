@@ -86,7 +86,16 @@
         </div>
         <div class="field-col">
           <label>모델 ID</label>
-          <input id="set-api-model" type="text" placeholder="deepseek-chat" />
+          <input id="set-api-model" type="text" placeholder="deepseek-flash" />
+        </div>
+        <div class="field-col">
+          <label>추론 수준</label>
+          <select id="set-api-effort">
+            <option value="off">끔 (가장 빠름)</option>
+            <option value="low">낮음 (추천)</option>
+            <option value="high">높음</option>
+            <option value="max">최대 (느림)</option>
+          </select>
         </div>
         <div class="field-col">
           <label>API Key</label>
@@ -104,6 +113,8 @@
         <div class="seg-control">
           <button type="button" class="tts-seg-btn active" data-engine="supertonic">Supertonic 3</button>
           <button type="button" class="tts-seg-btn" data-engine="edge">Edge-TTS</button>
+          <button type="button" class="tts-seg-btn" data-engine="sovits" title="딥식이 목소리 복제, API 모드에서만 (GPU 필요), 꺼져 있으면 Supertonic">GPT-SoVITS</button>
+          <button type="button" class="tts-seg-btn" data-engine="qwen" title="API 모드에서만 (GPU 필요, 느림), 꺼져 있으면 Supertonic">Qwen3</button>
         </div>
       </div>
 
@@ -126,6 +137,31 @@
         <div class="field-col">
           <label>말하기 속도 <span id="speed-val">1.08x</span></label>
           <input id="set-supertonic-speed" type="range" min="0.85" max="1.35" step="0.02" value="1.08" />
+        </div>
+      </div>
+
+      <div id="sovits-fields" class="hidden">
+        <div class="field-col">
+          <label>목소리 (GPT-SoVITS)</label>
+          <div class="mem-input-row">
+            <select id="set-sovits-voice"></select>
+            <button id="btn-sovits-preview" class="mini-btn" type="button">미리듣기</button>
+          </div>
+        </div>
+        <div class="field-col">
+          <label>목소리 파일로 새로 만들기 <span id="sovits-upload-status"></span></label>
+          <div class="mem-input-row">
+            <input id="sovits-file" type="file" accept="audio/*,video/*" class="hidden" />
+            <button id="btn-sovits-upload" class="mini-btn" type="button">파일 고르기</button>
+          </div>
+          <small class="voice-hint">한 사람이 또렷하게 말하는 3~10초 녹음 (mp3·wav·m4a·영상 다 됨, 길면 앞부분만 씀)</small>
+        </div>
+        <div class="field-col">
+          <label>녹음 속 문장 (틀리면 고쳐서 저장)</label>
+          <div class="mem-input-row">
+            <input id="set-sovits-text" type="text" />
+            <button id="btn-sovits-text" class="mini-btn" type="button">저장</button>
+          </div>
         </div>
       </div>
 
@@ -172,6 +208,19 @@
       <div class="field-row">
         <label>자동 화면 반응 (변화 감지 시 선톡)</label>
         <input id="set-auto-screen" type="checkbox" />
+      </div>
+
+      <div class="field-row">
+        <label>조용하면 먼저 말 걸기</label>
+        <input id="set-proactive" type="checkbox" />
+      </div>
+      <div class="field-row">
+        <label>먼저 말 걸기까지 (분)</label>
+        <input id="set-proactive-min" type="number" min="2" max="120" step="1" style="width:4.5em" />
+      </div>
+      <div class="field-row">
+        <label>눌러서 말하기만 (Ctrl+Shift+Space)</label>
+        <input id="set-ptt-only" type="checkbox" />
       </div>
 
       <div class="field-col">
