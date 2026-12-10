@@ -254,7 +254,15 @@ def _get_history_window() -> list[dict[str, str]]:
         ).fetchall()
     while rows and rows[0][0] != "user":  # chat templates expect user-first alternation
         rows.pop(0)
-    return [{"role": r, "content": c} for r, c in rows]
+    cleaned: list[dict[str, str]] = []
+    for role, content in rows:
+        if cleaned and cleaned[-1]["role"] == role:
+            cleaned[-1]["content"] = (cleaned[-1]["content"] + "\n" + content).strip()
+        else:
+            cleaned.append({"role": role, "content": content})
+    while cleaned and cleaned[-1]["role"] == "user":
+        cleaned.pop()  # avoid consecutive user turns when appending the new user message
+    return cleaned
 
 
 def _get_memories(limit: int = 15) -> list[dict[str, Any]]:
@@ -1786,8 +1794,16 @@ async def _execute_llm_tool(
             return "터미널 모니터링 설정이 꺼져 있습니다."
         return await asyncio.to_thread(_monitor_agent.handle_tool_command, a or "status")
 
+    if n == "git_status":
+        if not bool(cfg.get("monitor_enabled", True)):
+            return "시스템·Git 모니터링 설정이 꺼져 있습니다."
+        return await asyncio.to_thread(monitor_agent.get_git_status_summary, WORKSPACE_DIR)
+
     if not bool(cfg.get("pc_control_enabled", True)):
-        return "PC·앱·미디어 조작 설정이 꺼져 있습니다."
+        return "PC·앱·클립보드 설정이 꺼져 있습니다."
+
+    if n == "clipboard_read":
+        return await asyncio.to_thread(tools_agent.read_clipboard_text, 1200)
 
     if n == "media":
         alias_map = {
@@ -1812,6 +1828,7 @@ async def _execute_llm_tool(
 _TOOL_HINT_RE = re.compile(
     r"(?:틀어|재생|유튜브|브라우저|페이지|사이트|검색|찾아|알아봐|날씨|뉴스|패치|주가|환율|"
     r"볼륨|소리|시끄|음소거|다음\s*곡|이전\s*곡|멈춰|켜\s*줘|켜줘|열어|실행|"
+    r"클립보드|복사한|방금\s*복사|깃|git|커밋|브랜치|"
     r"gpu|vram|브이램|온도|cpu|램|ram|메모리|포트|리소스|사양|상태|"
     r"터미널|프로세스|로그|감시|지켜봐|모니터|빌드|에러\s*뜨|끝나면\s*알려|"
     r"타이머|알람|알려\s*줘)"
@@ -1839,6 +1856,10 @@ async def _fallback_tool_if_missed(
             return "browser_read", res
         res = await _execute_llm_tool("browser_goal", user_msg, cfg, has_fresh_ocr)
         return "browser_goal", res
+
+    if bool(cfg.get("monitor_enabled", True)) and re.search(r"감시.*(?:중지|꺼|멈춰|그만|취소)", user_msg):
+        res = await asyncio.to_thread(_monitor_agent.stop_watch, "")
+        return "terminal_watch", res
 
     loop = asyncio.get_running_loop()
     pc_res = await asyncio.to_thread(
@@ -1979,6 +2000,16 @@ def _pretool_for(user_msg: str, cfg: dict[str, Any]) -> Optional[tuple[str, str]
         q = _last_played_query()
         if q and bool(cfg.get("browser_agent_enabled", True)):
             return "youtube_play", q
+    if bool(cfg.get("pc_control_enabled", True)) and re.search(
+        r"(?:클립보드|방금\s*복사|복사한\s*(?:거|것|내용|글|코드|에러|텍스트|문장))", msg
+    ):
+        return "clipboard_read", ""
+    if bool(cfg.get("monitor_enabled", True)) and re.search(
+        r"(?:(?:깃|git)\s*(?:상태|status|브랜치|커밋|로그)|최근\s*커밋|수정된\s*파일)",
+        msg,
+        re.IGNORECASE,
+    ):
+        return "git_status", ""
     if bool(cfg.get("monitor_enabled", True)):
         scope = _status_scope(msg)
         if scope:
@@ -2169,6 +2200,10 @@ async def chat(req: ChatRequest):
                 if resp2.status == 200:
                     data2 = await resp2.json()
                     raw_reply = data2.get("choices", [{}])[0].get("message", {}).get("content") or ""
+    elif not pre_ctx:
+        fb = await _fallback_tool_if_missed(user_msg, cfg, bool(req.screen_full))
+        if fb:
+            print(f"[deepsiki/tool-fallback] {fb[0]}: {fb[1][:120]}")
     raw_reply, mem_facts = tools_agent.extract_memory_tags(raw_reply)
     raw_reply = tools_agent.strip_tool_calls(raw_reply)
     for fact in mem_facts:
@@ -2437,7 +2472,10 @@ async def chat_stream(req: ChatRequest):
                 # 딥식이 spoke her sentence first and appended [TOOL:...] at the end!
                 tool_name, tool_arg = state["inline_tool"]
                 tool_res = await _execute_llm_tool(tool_name, tool_arg, cfg, bool(req.screen_full))
-                if tool_name in ("web_search", "browser_read", "sys_status", "terminal_watch"):
+                if (
+                    tool_name in ("web_search", "browser_read", "sys_status", "terminal_watch", "clipboard_read", "git_status")
+                    or (tool_name == "browser_goal" and not browser_agent._is_safe_http_url(tool_arg))
+                ):
                     tool_ctx = (
                         f"[도구 실행 완료 ({tool_name}): {tool_res}]\n"
                         "(도구는 이미 실행했으니 추가 도구 태그 없이 바로 [감정:행동] 대사로 자연스럽게 답해.)"

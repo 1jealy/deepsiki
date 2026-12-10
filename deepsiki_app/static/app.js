@@ -384,19 +384,26 @@
     }
 
     const src = playbackAudioCtx.createMediaElementSource(audio);
-    playbackAnalyser = playbackAudioCtx.createAnalyser();
-    playbackAnalyser.fftSize = 256;
-    playbackData = new Uint8Array(playbackAnalyser.fftSize);
-    src.connect(playbackAnalyser);
-    playbackAnalyser.connect(playbackAudioCtx.destination);
+    const analyser = playbackAudioCtx.createAnalyser();
+    analyser.fftSize = 256;
+    playbackAnalyser = analyser;
+    playbackData = new Uint8Array(analyser.fftSize);
+    src.connect(analyser);
+    analyser.connect(playbackAudioCtx.destination);
 
     isSpeaking = true;
     if (animator) animator.setState("speaking");
 
     return new Promise((resolve) => {
+      let finished = false;
       const done = () => {
+        if (finished) return;
+        finished = true;
         isSpeaking = false;
         speakingCooldownUntil = performance.now() + 450;
+        if (playbackAnalyser === analyser) playbackAnalyser = null;
+        try { src.disconnect(); } catch (_) {}
+        try { analyser.disconnect(); } catch (_) {}
         if (animator) {
           animator.setMouthLevel(0);
           animator.setState("idle");
@@ -412,7 +419,7 @@
   // -------------------------------------------------------------------------
   // 3. Chat Pipeline (+ Emotion/Action + 3-Way Screen Recognition)
   // -------------------------------------------------------------------------
-  const SCREEN_INTENT_RE = /(화면|이거\s*봐|여기\s*봐|모니터|스크린|지금\s*뭐\s*(하|보|켜)|보여\?|보고\s*있|눌러\s*줘|눌러줘|클릭해)/;
+  const SCREEN_INTENT_RE = /(화면|이거\s*봐|여기\s*봐|모니터|스크린|지금\s*뭐\s*(하|보|켜)|보여\?|보고\s*있)/;
 
   async function sendMessage(text, fromVoice = false, forceScreen = false, opts = {}) {
     const proactive = Boolean(opts.proactive);
@@ -425,12 +432,18 @@
 
     if (animator) animator.setState("thinking");
     const wantsBrowser = !proactive && /(브라우저|페이지\s*(?:요약|읽어)|사이트\s*(?:들어가|열어서)|유튜브.*(?:틀어|재생)|들어가서.*(?:눌러|찾아|읽어))/.test(clean);
+    const wantsClip = !proactive && !wantsBrowser && /(클립보드|방금\s*복사|복사한)/.test(clean);
+    const wantsMonitor = !proactive && !wantsBrowser && !wantsClip && /(gpu|vram|브이램|온도|cpu|램|ram|메모리|포트|터미널|프로세스|로그\s*감시|깃|git)/i.test(clean);
     const wantsScreen = !proactive && !wantsBrowser && (forceScreen || screenArmed || SCREEN_INTENT_RE.test(clean));
     const thinkingLabel = wantsBrowser
       ? "브라우저 조작하는 중"
-      : wantsScreen
-        ? "화면 보며 생각하는 중"
-        : "답변 생각하는 중";
+      : wantsClip
+        ? "클립보드 읽는 중"
+        : wantsMonitor
+          ? "시스템 상태 확인 중"
+          : wantsScreen
+            ? "화면 보며 생각하는 중"
+            : "답변 생각하는 중";
     dockEl.classList.add("thinking");
     if (!proactive) {
       showSubtitle(thinkingLabel, 0, true);
@@ -813,6 +826,10 @@
   const setPcControlEnabled = document.getElementById("set-pc-control-enabled");
   const setBrowserAgentEnabled = document.getElementById("set-browser-agent-enabled");
   const setBrowserCdpUrl = document.getElementById("set-browser-cdp-url");
+  const setMonitorEnabled = document.getElementById("set-monitor-enabled");
+  const setResourceAlertEnabled = document.getElementById("set-resource-alert-enabled");
+  const monitorLiveText = document.getElementById("monitor-live-text");
+  const btnMonitorStop = document.getElementById("btn-monitor-stop");
   const setBubbleEnabled = document.getElementById("set-bubble-enabled");
   const setAutoScreen = document.getElementById("set-auto-screen");
   const setProactive = document.getElementById("set-proactive");
@@ -856,6 +873,8 @@
     browserSegBtns.forEach((b) => b.classList.toggle("active", b.dataset.bmode === bmode));
     if (cdpFields) cdpFields.classList.toggle("hidden", bmode !== "cdp");
     if (setBrowserCdpUrl) setBrowserCdpUrl.value = settings.browser_cdp_url || "http://127.0.0.1:9222";
+    if (setMonitorEnabled) setMonitorEnabled.checked = settings.monitor_enabled !== false;
+    if (setResourceAlertEnabled) setResourceAlertEnabled.checked = settings.resource_alert_enabled !== false;
     if (setBubbleEnabled) setBubbleEnabled.checked = Boolean(settings.bubble_enabled);
     if (setAutoScreen) setAutoScreen.checked = Boolean(settings.auto_screen_watch);
     if (setProactive) setProactive.checked = settings.proactive_enabled !== false;
@@ -930,8 +949,36 @@
     }
   });
 
+  async function refreshMonitorBox() {
+    if (!monitorLiveText) return;
+    try {
+      const r = await fetch("/api/monitor/status");
+      if (!r.ok) return;
+      const d = await r.json();
+      const gpuPart = d.gpu ? `GPU ${d.gpu.temp_c}°C · VRAM ${d.gpu.vram_used_mb}/${d.gpu.vram_total_mb}MB` : "GPU 정보 없음";
+      const ramPart = d.ram ? `RAM ${d.ram.ram_used_gb}/${d.ram.ram_total_gb}GB (${d.ram.ram_pct}%)` : "";
+      const wCount = (d.watches?.processes?.length || 0) + (d.watches?.logs?.length || 0);
+      monitorLiveText.textContent = `${gpuPart} | ${ramPart}` + (wCount ? ` · 감시 ${wCount}건` : "");
+      if (btnMonitorStop) btnMonitorStop.classList.toggle("hidden", wCount === 0);
+    } catch (_) {
+      if (monitorLiveText) monitorLiveText.textContent = "모니터링 정보 조회 실패";
+    }
+  }
+
+  if (btnMonitorStop) {
+    btnMonitorStop.addEventListener("click", async () => {
+      await fetch("/api/monitor/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "process", target: "all" }),
+      }).catch(() => {});
+      refreshMonitorBox();
+    });
+  }
+
   settingsBtn.addEventListener("click", () => {
     settingsPanel.classList.toggle("hidden");
+    if (!settingsPanel.classList.contains("hidden")) refreshMonitorBox();
     positionUiAroundAvatar();
   });
   settingsClose.addEventListener("click", () => settingsPanel.classList.add("hidden"));
@@ -1127,6 +1174,8 @@
       browser_agent_enabled: setBrowserAgentEnabled ? setBrowserAgentEnabled.checked : true,
       browser_agent_mode: settings.browser_agent_mode || "dedicated",
       browser_cdp_url: setBrowserCdpUrl ? setBrowserCdpUrl.value.trim() : "http://127.0.0.1:9222",
+      monitor_enabled: setMonitorEnabled ? setMonitorEnabled.checked : true,
+      resource_alert_enabled: setResourceAlertEnabled ? setResourceAlertEnabled.checked : true,
       bubble_enabled: setBubbleEnabled ? setBubbleEnabled.checked : false,
       auto_screen_watch: setAutoScreen ? setAutoScreen.checked : false,
       proactive_enabled: setProactive ? setProactive.checked : true,

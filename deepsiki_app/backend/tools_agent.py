@@ -155,6 +155,61 @@ def is_dangerous_click_target(text: str) -> bool:
     return bool(_DANGEROUS_CLICK_RE.search(text or ""))
 
 
+_CF_UNICODETEXT = 13
+_SECRET_KEY_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})\b"
+)
+
+
+def redact_clipboard_secrets(text: str) -> str:
+    return _SECRET_KEY_RE.sub("[REDACTED_KEY]", text or "")
+
+
+def read_clipboard_text(max_chars: int = 1200) -> str:
+    """Read UTF-16LE clipboard text via Win32 CF_UNICODETEXT and mask obvious API keys."""
+    if os.name != "nt":
+        return "클립보드 읽기는 Windows에서만 지원됩니다."
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_int
+    user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+    user32.IsClipboardFormatAvailable.restype = ctypes.c_int
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = ctypes.c_int
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_int
+
+    if not user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+        return "클립보드가 비어 있거나 텍스트가 아닙니다."
+    if not user32.OpenClipboard(None):
+        return "클립보드를 열지 못했습니다."
+    try:
+        handle = user32.GetClipboardData(_CF_UNICODETEXT)
+        if not handle:
+            return "클립보드가 비어 있거나 텍스트가 아닙니다."
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return "클립보드 메모리를 읽지 못했습니다."
+        try:
+            raw = ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+    clean = redact_clipboard_secrets((raw or "").strip())
+    if not clean:
+        return "클립보드가 비어 있거나 텍스트가 아닙니다."
+    if len(clean) > max_chars:
+        clean = clean[:max_chars] + "…(이하 생략)"
+    return f"[클립보드 내용 ({len(clean)}자)]\n{clean}"
+
+
 # ---------------------------------------------------------------------------
 # 3. Dynamic App & Website Resolver (Start Menu Scan + Live Web Search, No Hardcoding!)
 # ---------------------------------------------------------------------------
@@ -482,11 +537,13 @@ def build_tool_prompt_block(
         items.extend([
             "[TOOL:media|volume_up/down/mute/play_pause/next/prev]",
             "[TOOL:launch_app|앱]",
+            "[TOOL:clipboard_read|]",
         ])
     if monitor_enabled:
         items.extend([
             "[TOOL:sys_status|gpu/ram/ports/port:번호/all]",
             "[TOOL:terminal_watch|status/procs/watch_proc:이름/watch_log:경로/tail:경로/stop]",
+            "[TOOL:git_status|]",
         ])
     items.append("[TOOL:timer|초|내용]")
     return (

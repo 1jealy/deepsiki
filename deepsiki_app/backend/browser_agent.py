@@ -231,6 +231,30 @@ def _extract_json_action(raw: str) -> Optional[dict[str, Any]]:
         return None
 
 
+_SKIP_PAGE_PREFIXES = ("devtools://", "chrome-extension://", "edge://", "brave://extensions")
+
+
+def _pick_best_page(pages: list[Any]):
+    """Pick the most recent normal user tab, skipping devtools/extension background pages."""
+    if not pages:
+        return None
+    normal = []
+    for p in pages:
+        try:
+            url = (p.url or "").lower()
+        except Exception:
+            url = ""
+        if url.startswith(_SKIP_PAGE_PREFIXES):
+            continue
+        normal.append(p)
+    http_pages = [p for p in normal if (getattr(p, "url", "") or "").lower().startswith(("http://", "https://"))]
+    if http_pages:
+        return http_pages[-1]
+    if normal:
+        return normal[-1]
+    return pages[-1]
+
+
 class BrowserAgentManager:
     """Manages a persistent Playwright browser session in either Dedicated or CDP mode."""
 
@@ -285,6 +309,10 @@ class BrowserAgentManager:
                     and (mode != "cdp" or self._cdp_url == cdp_url)
                     and not self._page.is_closed()
                 ):
+                    if self._mode == "cdp" and self._context is not None:
+                        picked = _pick_best_page(self._context.pages)
+                        if picked is not None and picked != self._page:
+                            self._page = picked
                     return self._page
             except Exception:
                 pass
@@ -306,7 +334,7 @@ class BrowserAgentManager:
             contexts = self._browser.contexts
             self._context = contexts[0] if contexts else await self._browser.new_context()
             pages = self._context.pages
-            self._page = pages[-1] if pages else await self._context.new_page()
+            self._page = _pick_best_page(pages) if pages else await self._context.new_page()
             return self._page
 
         # Dedicated mode: FIRST try attaching to the user's own Brave/Chrome on 9222 if open!
@@ -318,7 +346,7 @@ class BrowserAgentManager:
                 contexts = self._browser.contexts
                 self._context = contexts[0] if contexts else await self._browser.new_context()
                 pages = self._context.pages
-                self._page = pages[-1] if pages else await self._context.new_page()
+                self._page = _pick_best_page(pages) if pages else await self._context.new_page()
                 return self._page
             except Exception:
                 pass
@@ -362,7 +390,7 @@ class BrowserAgentManager:
         contexts = self._browser.contexts
         self._context = contexts[0] if contexts else await self._browser.new_context()
         pages = self._context.pages
-        self._page = pages[-1] if pages else await self._context.new_page()
+        self._page = _pick_best_page(pages) if pages else await self._context.new_page()
         try:
             await self._context.route(
                 _AD_HOST_RE,

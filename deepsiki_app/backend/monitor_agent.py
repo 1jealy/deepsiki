@@ -418,6 +418,30 @@ def format_system_status(scope: str = "all") -> str:
     return " | ".join(parts)
 
 
+def get_git_status_summary(repo_dir: Path) -> str:
+    """Return a concise Korean summary of git branch, changed files, and last 3 commits."""
+    repo = str(repo_dir)
+    status_out = _run_hidden(["git", "-C", repo, "status", "-sb"], timeout=3.0).strip()
+    if not status_out:
+        return "Git 저장소 상태를 읽지 못했습니다."
+    lines = [ln.rstrip() for ln in status_out.splitlines() if ln.strip()]
+    branch_line = lines[0].lstrip("# ").strip() if lines else "unknown"
+    changed = lines[1:]
+    parts = [f"브랜치: {branch_line}"]
+    if not changed:
+        parts.append("변경된 파일 없음(깨끗한 상태)")
+    else:
+        preview = ", ".join(ln.strip() for ln in changed[:8])
+        more = f" 외 {len(changed) - 8}개" if len(changed) > 8 else ""
+        parts.append(f"변경 {len(changed)}개: {preview}{more}")
+
+    log_out = _run_hidden(["git", "-C", repo, "log", "-n", "3", "--oneline"], timeout=3.0).strip()
+    if log_out:
+        commits = " / ".join(ln.strip() for ln in log_out.splitlines() if ln.strip())
+        parts.append(f"최근 커밋: {commits}")
+    return " | ".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # 2. Win32 Fast Process Liveness Check (Zero Subprocesses)
 # ---------------------------------------------------------------------------

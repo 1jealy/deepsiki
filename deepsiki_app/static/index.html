@@ -181,7 +181,7 @@
       </div>
 
       <div class="field-row">
-        <label>PC · 앱 · 마우스 조작 허용</label>
+        <label>PC · 앱 · 클립보드 도구</label>
         <input id="set-pc-control-enabled" type="checkbox" checked />
       </div>
 
@@ -203,6 +203,21 @@
           <label>기존 브라우저 CDP 주소</label>
           <input id="set-browser-cdp-url" type="text" placeholder="http://127.0.0.1:9222" />
         </div>
+      </div>
+
+      <div class="field-row">
+        <label>시스템 · 터미널 모니터링</label>
+        <input id="set-monitor-enabled" type="checkbox" checked />
+      </div>
+
+      <div class="field-row">
+        <label>GPU 과열 · 램 부족 자동 알림</label>
+        <input id="set-resource-alert-enabled" type="checkbox" checked />
+      </div>
+
+      <div id="monitor-live-box" class="monitor-box">
+        <div id="monitor-live-text">시스템 상태 불러오는 중...</div>
+        <button id="btn-monitor-stop" class="mini-btn ghost hidden" type="button">감시 중지</button>
       </div>
 
       <div class="field-row">
