@@ -32,8 +32,7 @@ router = APIRouter()
 
 _deps: dict[str, Any] = {}
 
-MAX_STEPS = 12  # tool rounds per answer (multi-step security investigations need the room)
-NUDGE_STEP = 8  # from this step on, remind the model it may answer with what it has
+MAX_STEPS = 30  # runaway-loop safety ceiling; context budget (_TOOLS_OFF_BELOW) governs normal local turns
 EFFORTS = ("off", "low", "high", "max")
 
 
@@ -760,15 +759,10 @@ async def _agent_stream(req: AgentChatRequest):
                 pass
         yield _sse({"type": "meta", "model": model, "local": local, "effort": effort, "n_ctx": n_ctx})
         told_to_answer = False
-        nudged = False
         stored: dict[str, str] = {}  # full text of results cut for the model (read_tool_output)
         last_call: tuple[str, str, bool] = ("", "", False)  # name, args, failed
         for step in range(MAX_STEPS + 1):
             use_tools = step < MAX_STEPS
-            # Qwen's template only allows a system message first, so notes go in as user turns
-            if use_tools and step >= NUDGE_STEP and not nudged:
-                nudged = True
-                messages.append({"role": "user", "content": "[알림] 도구를 이미 여러 번 썼다. 지금까지 결과로 충분하면 더 찾지 말고 바로 답해라."})
             max_tokens = 16384
             if local:
                 # an 8k context fills after a few searches: shrink old tool results to fit,
