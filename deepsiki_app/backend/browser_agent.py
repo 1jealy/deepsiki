@@ -232,10 +232,32 @@ def _extract_json_action(raw: str) -> Optional[dict[str, Any]]:
 
 
 _SKIP_PAGE_PREFIXES = ("devtools://", "chrome-extension://", "edge://", "brave://extensions")
+# 딥식이's own pages (the agent-only app window, /remote, ...) are served by this backend and
+# open in the same Brave profile as the browser tools: never pick, list, read or drive them.
+_OWN_PORT = os.environ.get("DEEPSIKI_PORT", "48920")
+_OWN_PAGE_PREFIXES = tuple(f"{s}://{h}:{_OWN_PORT}" for s in ("http", "https") for h in ("127.0.0.1", "localhost"))
+
+
+def _is_own_url(url: str) -> bool:
+    return (url or "").lower().startswith(_OWN_PAGE_PREFIXES)
+
+
+def _is_own_page(page: Any) -> bool:
+    try:
+        return _is_own_url(page.url)
+    except Exception:
+        return False
+
+
+def _user_pages(pages: list[Any]) -> list[Any]:
+    """Tabs the browser tools may use: all pages but 딥식이's own app windows."""
+    return [p for p in pages if not _is_own_page(p)]
 
 
 def _pick_best_page(pages: list[Any]):
-    """Pick the most recent normal user tab, skipping devtools/extension background pages."""
+    """Pick the most recent normal user tab, skipping devtools/extension background pages and
+    딥식이's own windows. None when there is no such tab: the caller opens a new one."""
+    pages = _user_pages(pages)
     if not pages:
         return None
     normal = []
@@ -427,6 +449,8 @@ class BrowserAgentManager:
                         picked = _pick_best_page(self._context.pages)
                         if picked is not None and picked != self._page:
                             self._page = picked
+                    if _is_own_page(self._page):
+                        self._page = _pick_best_page(self._context.pages) or await self._context.new_page()
                     return self._page
             except Exception:
                 pass
@@ -448,7 +472,7 @@ class BrowserAgentManager:
             contexts = self._browser.contexts
             self._context = contexts[0] if contexts else await self._browser.new_context()
             pages = self._context.pages
-            self._page = _pick_best_page(pages) if pages else await self._context.new_page()
+            self._page = _pick_best_page(pages) or await self._context.new_page()
             return self._page
 
         # Dedicated mode: FIRST try attaching to the user's own Brave/Chrome on 9222 if open!
@@ -460,7 +484,7 @@ class BrowserAgentManager:
                 contexts = self._browser.contexts
                 self._context = contexts[0] if contexts else await self._browser.new_context()
                 pages = self._context.pages
-                self._page = _pick_best_page(pages) if pages else await self._context.new_page()
+                self._page = _pick_best_page(pages) or await self._context.new_page()
                 return self._page
             except Exception:
                 pass
@@ -504,7 +528,7 @@ class BrowserAgentManager:
         contexts = self._browser.contexts
         self._context = contexts[0] if contexts else await self._browser.new_context()
         pages = self._context.pages
-        self._page = _pick_best_page(pages) if pages else await self._context.new_page()
+        self._page = _pick_best_page(pages) or await self._context.new_page()
         try:
             await self._context.route(
                 _AD_HOST_RE,
@@ -1160,7 +1184,7 @@ class BrowserAgentManager:
         if not self._context:
             return ""
         lines: list[str] = []
-        for i, p in enumerate(self._context.pages[:12]):
+        for i, p in enumerate(_user_pages(self._context.pages)[:12]):
             try:
                 title = (await p.title())[:40] if not p.is_closed() else "(닫힘)"
                 url = (p.url or "")[:60]
@@ -1186,10 +1210,12 @@ class BrowserAgentManager:
             raw = await asyncio.to_thread(
                 lambda: urllib.request.urlopen(f"{self._cdp_url}/json", timeout=2).read()
             )
-            front = next((t["id"] for t in json.loads(raw) if t.get("type") == "page"), None)
+            # the most recently active tab that is not 딥식이's own app window
+            front = next((t["id"] for t in json.loads(raw)
+                          if t.get("type") == "page" and not _is_own_url(t.get("url", ""))), None)
             if not front:
                 return page
-            for p in self._context.pages:
+            for p in _user_pages(self._context.pages):
                 session = await self._context.new_cdp_session(p)
                 try:
                     info = await session.send("Target.getTargetInfo")
@@ -1434,7 +1460,7 @@ class BrowserAgentManager:
 
                 elif kind == "switch_tab":
                     idx = act.get("index")
-                    pages = self._context.pages if self._context else []
+                    pages = _user_pages(self._context.pages) if self._context else []
                     if isinstance(idx, int) and 0 <= idx < len(pages):
                         page = pages[idx]
                         self._page = page
@@ -1455,9 +1481,9 @@ class BrowserAgentManager:
                     history_log.append(f"new_tab {url}")
 
                 elif kind == "close_tab":
-                    if len(self._context.pages) > 1:
+                    if len(_user_pages(self._context.pages)) > 1:
                         await page.close()
-                        self._page = self._context.pages[-1]
+                        self._page = _user_pages(self._context.pages)[-1]
                         page = self._page
                         await self._bring_visible(page)
                         history_log.append("close_tab")
