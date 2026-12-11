@@ -39,6 +39,13 @@ if (-not $UseLocalLlm) {
         try { $hasVision = (Invoke-RestMethod "http://127.0.0.1:8080/props" -TimeoutSec 3).modalities.vision } catch { $hasVision = $true }
         if (-not $hasVision) { Write-Host "  주의: 실행 중인 LLM에 비전 모듈이 없어 화면 보기가 안 됩니다. 에이전트 전용 창을 닫고 다시 실행하세요." -ForegroundColor Yellow }
     }
+    # each mode has its own model (see the model choice below): say so when the other one is running
+    try { $runningModel = [string](Invoke-RestMethod "http://127.0.0.1:8080/v1/models" -TimeoutSec 3).data[0].id } catch { $runningModel = "" }
+    if ($runningModel -like "*Unbound*" -and -not $AgentOnly) {
+        Write-Host "  주의: 에이전트용 Unbound 모델이 실행 중입니다. 음성 대화용 Heretic v2로 쓰려면 에이전트 전용 창을 닫고 다시 실행하세요." -ForegroundColor Yellow
+    } elseif ($runningModel -like "*Heretic*" -and $AgentOnly) {
+        Write-Host "  참고: 음성 대화용 Heretic v2 모델을 같이 씁니다 (에이전트용 Unbound는 딥식이를 끈 뒤 실행할 때 켜집니다)." -ForegroundColor DarkYellow
+    }
 } else {
     $LlamaExe = "$Root\tools\llama.cpp\llama-server.exe"
     $Qwen4Dir = "$Root\models\qwen4"
@@ -48,7 +55,7 @@ if (-not $UseLocalLlm) {
     # Qwen4-35B-A3B-Unbound v1.2 (nokeepai) IQ4_XS: fine-tuned, not abliterated; Chinese leakage
     # fixed in the weights. Its shard 2 (the PLE/Engram table) is byte-identical to Heretic v2's,
     # so it is a hardlink to that file. mmproj Q8_0 (614MB) instead of F16/BF16 (~900MB).
-    # Chosen over Heretic v2 when present. (Cyber GSQ-RCO IQ3_XXS was tried 2026-12-11: half the
+    # Used by agent-only (see below). (Cyber GSQ-RCO IQ3_XXS was tried 2026-12-11: half the
     # speed on this PC, ~8 tok/s, and was removed.)
     $UnboundDir = "$Root\models\qwen4-unbound"
     $UnboundShard1 = "$UnboundDir\Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf"
@@ -67,12 +74,18 @@ if (-not $UseLocalLlm) {
     $IsQwen4 = $false
     $IsUnbound = $false
     $IsMoE26B = $false
-    if ((Test-Path $UnboundShard1) -and (Test-Path $UnboundShard2) -and (Test-Path $UnboundMmproj)) {
+    # One model per mode (decided 2026-12-11): the voice chat runs Heretic v2, which kept to the
+    # [TOOL:...] tag rules (7/7) where Unbound made up weather/news and skipped the agent tag; its
+    # Chinese is blocked by the voice chat's grammar. Agent-only runs Unbound: agent mode sends
+    # tools, so that grammar can't be used there, and Unbound writes no Chinese on its own.
+    $HasUnbound = (Test-Path $UnboundShard1) -and (Test-Path $UnboundShard2) -and (Test-Path $UnboundMmproj)
+    $HasHeretic = (Test-Path $Qwen4Shard1) -and (Test-Path $Qwen4Shard2)
+    if ($HasUnbound -and ($AgentOnly -or -not $HasHeretic)) {
         $ModelPath = $UnboundShard1
         $MmprojPath = $UnboundMmproj
         $IsQwen4 = $true
         $IsUnbound = $true
-    } elseif ((Test-Path $Qwen4Shard1) -and (Test-Path $Qwen4Shard2)) {
+    } elseif ($HasHeretic) {
         $ModelPath = $Qwen4Shard1
         $MmprojPath = $Qwen4Mmproj
         $IsQwen4 = $true
