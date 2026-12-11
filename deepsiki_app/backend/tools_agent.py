@@ -526,7 +526,11 @@ def build_tool_prompt_block(
     """Ultra-compact (~85 tokens) core tool spec for fast prefill & high compliance."""
     items: list[str] = []
     if web_search_enabled:
-        items.append("[TOOL:web_search|검색어]")
+        items.extend([
+            "[TOOL:web_search|검색어]",
+            "[TOOL:news_search|최신 뉴스 검색어]",
+            "[TOOL:fetch_url|링크]",
+        ])
     if browser_agent_enabled:
         items.extend([
             "[TOOL:youtube_play|곡명]",
@@ -546,9 +550,12 @@ def build_tool_prompt_block(
             "[TOOL:git_status|]",
         ])
     items.append("[TOOL:timer|초|내용]")
+    # hands a longer job to agent mode, which works in the background and reports back by voice
+    items.append("[TOOL:agent|한 줄 요청]")
     return (
         "# 도구 (필요시 태그 1개 출력, 일반 수다는 [감정:행동] 대사만)\n"
         + " ".join(items)
+        + "\nagent: 여러 번 찾아 비교·정리하는 긴 조사나 사이트 분석은 에이전트에게 한 줄로 맡긴다 (결과는 나중에 알려줌)."
     )
 
 

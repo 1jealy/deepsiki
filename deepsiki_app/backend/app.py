@@ -1768,6 +1768,29 @@ def _open_in_user_browser(url: str) -> str:
     return f"주인님 브라우저에서 {url} 페이지를 열었습니다."
 
 
+async def _report_agent_result(task: str, answer: str, error: str) -> None:
+    """A job the voice chat handed to agent mode ended: say the result in a few sentences."""
+    cfg = _load_settings()
+    if not answer.strip():
+        why = f" ({error[:80]})" if error else ""
+        await _speak_proactive(f"주인님, 맡기신 '{task[:40]}' 일은 에이전트가 끝내지 못했어요{why}.",
+                               emotion="sad", action="tilt", event_type="reminder")
+        return
+    text = await _call_llm_oneshot(cfg, [
+        {"role": "system", "content": (
+            "너는 딥식이다. 주인님이 에이전트에게 맡긴 일의 결과를 말로 전한다. 존댓말로 핵심만 "
+            "2~3문장. 마크다운·목록·링크·이모지 없이 소리 내어 읽기 좋은 문장으로. 결과에 없는 "
+            "내용은 지어내지 않는다. 한국어만 쓴다.")},
+        {"role": "user", "content": f"맡긴 일: {task}\n\n에이전트 결과:\n{answer[:3500]}"},
+    ], max_tokens=220)
+    text = tools_agent.strip_tool_calls(text or "").strip()
+    if not text:
+        text = f"주인님, 맡기신 '{task[:40]}' 일이 끝났어요. 에이전트 창에 정리해 뒀어요."
+    elif "에이전트 창" not in text:
+        text += " 자세한 건 에이전트 창에 남겨 뒀어요."
+    await _speak_proactive(text, emotion="excited", action="nod", event_type="reminder")
+
+
 async def _execute_llm_tool(
     name: str, arg: str, cfg: dict[str, Any], has_fresh_ocr: bool
 ) -> str:
@@ -1781,6 +1804,16 @@ async def _execute_llm_tool(
             return "웹 검색 설정이 꺼져 있습니다."
         res = await asyncio.to_thread(tools_agent.web_search_sync, a, 4)
         return res or f"'{a}'에 대한 검색 결과를 찾지 못했습니다."
+
+    # agent mode's tools, borrowed by the voice chat
+    if n in ("news_search", "fetch_url"):
+        if n == "news_search" and not bool(cfg.get("web_search_enabled", True)):
+            return "웹 검색 설정이 꺼져 있습니다."
+        res = await agent_mode.run_tool_for_voice(n, a, cfg)
+        return res[:2500]
+
+    if n == "agent":
+        return await agent_mode.start_for_voice(a, _report_agent_result)
 
     if n in ("youtube_play", "browser_read", "browser_goal"):
         if not bool(cfg.get("browser_agent_enabled", True)):
@@ -2544,7 +2577,9 @@ async def chat_stream(req: ChatRequest):
                 tool_name, tool_arg = state["inline_tool"]
                 tool_res = await _execute_llm_tool(tool_name, tool_arg, cfg, bool(req.screen_full))
                 if (
-                    tool_name in ("web_search", "browser_read", "sys_status", "terminal_watch", "clipboard_read", "git_status")
+                    # not "agent": she already said she is handing it over, and the result comes later
+                    tool_name in ("web_search", "news_search", "fetch_url", "browser_read",
+                                  "sys_status", "terminal_watch", "clipboard_read", "git_status")
                     or (tool_name == "browser_goal" and not browser_agent._is_safe_http_url(tool_arg))
                 ):
                     tool_ctx = (

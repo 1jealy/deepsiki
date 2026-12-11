@@ -133,6 +133,8 @@ TOOLS = [
     _fn("terminal_watch", "터미널·로그·프로세스 감시를 시작/중지/조회한다.", "예: 'status', 'log auto', 'stop all'"),
 ]
 
+VOICE_TOOLS = [t for t in TOOLS if t["function"]["name"] != "terminal_run"]
+
 SYSTEM_PROMPT = (
     "너는 '딥식이'의 에이전트 모드다. 음성 대화가 아니라 텍스트로 일을 처리하는 모드라서, "
     "짧게 말할 필요 없이 정확하고 충분히 자세하게 답한다. 주인님을 '주인님'이라고 부르고 존댓말을 쓴다.\n"
@@ -304,6 +306,9 @@ class AgentChatRequest(BaseModel):
     messages: list[AgentMessage]
     effort: Optional[str] = None
     chat_id: Optional[str] = None  # the stored conversation the finished answer is saved into
+    # jobs handed over by the voice chat run unattended: no terminal_run, whose approval
+    # would wait up to 10 minutes for a click nobody is there to make
+    no_terminal: bool = False
 
 
 _ANSWER_RESERVE = 6000  # tokens kept free for the final answer (local model)
@@ -591,7 +596,7 @@ async def _agent_stream(req: AgentChatRequest):
             }
             payload["stream_options"] = {"include_usage": True}
             if use_tools:
-                payload["tools"] = TOOLS
+                payload["tools"] = VOICE_TOOLS if req.no_terminal else TOOLS
             if local:
                 # The launcher starts llama-server with --reasoning off for the voice chat;
                 # Qwen's template still takes enable_thinking per request (reasoning_effort -> 500).
@@ -1135,3 +1140,59 @@ async def restore_chat(chat_id: str):
     if not await asyncio.to_thread(back):
         raise HTTPException(status_code=404, detail="nothing to restore")
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# The voice chat (딥식이 on the desktop) hands longer jobs to agent mode with [TOOL:agent|...].
+# The job runs in the background like any agent answer and is saved as a conversation, so the
+# whole answer, its searches and sources can be read in the agent window; when it ends,
+# on_done(task, answer, error) lets the voice chat say the result out loud.
+# ---------------------------------------------------------------------------
+_voice_job: Optional[_Job] = None
+
+
+async def start_for_voice(
+    task: str, on_done: Callable[[str, str, str], Awaitable[None]]
+) -> str:
+    global _voice_job
+    task = task.strip()
+    if not task:
+        return "에이전트에게 맡길 일이 비어 있습니다."
+    if _voice_job is not None and not _voice_job.done:
+        return "에이전트가 이미 다른 일을 하고 있어서 새 일은 맡기지 못했습니다. 지금 일이 끝나면 결과를 말로 알려줍니다."
+    chat_id = "voice-" + uuid.uuid4().hex[:12]
+    chat = {
+        "id": chat_id,
+        "title": ("[음성] " + task)[:80],
+        "messages": [{"role": "user", "content": task}],
+        "updated": time.time(),
+    }
+
+    def write() -> None:
+        (_chats_dir() / f"{chat_id}.json").write_text(json.dumps(chat, ensure_ascii=False), encoding="utf-8")
+
+    await asyncio.to_thread(write)
+    job = _Job(chat_id)
+    _jobs[job.id] = job
+    _voice_job = job
+    await job.add(_sse({"type": "job", "id": job.id}))
+    await asyncio.to_thread(_mark_job, job)
+    _jlog(f"job {job.id} start from voice chat: {task[:80]!r}")
+    req = AgentChatRequest(messages=[AgentMessage(role="user", content=task)], chat_id=chat_id, no_terminal=True)
+
+    async def run() -> None:
+        await _run_job(job, req)
+        reply = _reply_from_events(job)
+        try:
+            await on_done(task, reply.get("content") or "", reply.get("error") or "")
+        except Exception as exc:
+            print(f"[deepsiki/agent] voice report failed: {exc!r}")
+
+    job.task = asyncio.create_task(run())
+    return ("에이전트에게 맡겼다. 결과는 아직 없고, 끝나면 딥식이가 따로 말로 알려준다. "
+            "자세한 답은 에이전트 창에 '[음성]' 대화로 남는다.")
+
+
+async def run_tool_for_voice(name: str, arg: str, cfg: dict[str, Any]) -> str:
+    """news_search / fetch_url for the voice chat, which has no tool of its own for these."""
+    return await _run_tool(name, json.dumps({"arg": arg}, ensure_ascii=False), cfg)
