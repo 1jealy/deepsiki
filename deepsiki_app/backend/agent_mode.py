@@ -24,6 +24,8 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
+from tool_compact import compact_tool_result
+
 router = APIRouter()
 
 _deps: dict[str, Any] = {}
@@ -41,8 +43,10 @@ def init(
     static_dir: Any,
     screenshot: Optional[Callable[[], Awaitable[Optional[dict[str, Any]]]]] = None,
     data_dir: Any = None,
+    browser: Any = None,
 ) -> None:
     _deps.update(
+        browser=browser,
         load_settings=load_settings,
         is_local_llm=is_local_llm,
         execute_tool=execute_tool,
@@ -62,8 +66,9 @@ SCREEN_TOOLS = {"browser_read", "browser_goal", "youtube_play", "launch_app",
 
 async def _screen_event(tool: str) -> Optional[dict[str, Any]]:
     grab = _deps.get("screenshot")
-    if grab is None:
-        return None
+    b = _deps.get("browser")
+    if grab is None or (b is not None and b.cast_active):
+        return None  # the panel's screencast already shows the page live
     shot = await grab()
     if not shot:
         return None
@@ -131,7 +136,31 @@ TOOLS = [
         "비대화형 명령만 쓰고, 지우거나 바꾸는 명령은 사용자가 원할 때만 쓴다.",
         "PowerShell 명령. 예: 'Get-ChildItem ~/Desktop', 'git -C C:/repo log -5 --oneline'"),
     _fn("terminal_watch", "터미널·로그·프로세스 감시를 시작/중지/조회한다.", "예: 'status', 'log auto', 'stop all'"),
+    _fn("read_tool_output", "길어서 잘린 도구 결과의 원문을 이어서 읽는다. 잘린 결과 끝에 적힌 번호와 위치를 그대로 쓴다.",
+        "결과 번호와 시작 글자 위치. 예: 'r3 3000'"),
 ]
+
+# safe to run at the same time when the model asks for several in one step (no shared browser,
+# no approval prompt)
+PARALLEL_TOOLS = {"web_search", "news_search", "fetch_url", "read_tool_output"}
+_FAILED = re.compile(r"실패|오류|에러|찾지 못|없습니다|error|fail|not found|timed? ?out|denied|refused", re.I)
+
+
+def _read_stored(store: dict[str, str], arg: str, cap: int) -> str:
+    """read_tool_output: a slice of a result that was cut before it went to the model."""
+    parts = arg.replace(",", " ").split()
+    key = parts[0].lower() if parts else ""
+    if key not in store:
+        return f"'{key}' 결과가 없다. 이번 질문에서 잘린 결과 번호: {', '.join(store) or '없음'}"
+    text = store[key]
+    try:
+        start = max(0, int(parts[1])) if len(parts) > 1 else 0
+    except ValueError:
+        start = 0
+    piece = text[start:start + cap]
+    end = start + len(piece)
+    more = f"\n[{key} 전체 {len(text)}자 중 {start}~{end}자. 이어 읽기: read_tool_output('{key} {end}')]" if end < len(text) else f"\n[{key} 끝]"
+    return piece + more
 
 VOICE_TOOLS = [t for t in TOOLS if t["function"]["name"] != "terminal_run"]
 
@@ -544,7 +573,9 @@ async def _agent_stream(req: AgentChatRequest):
             break
 
     # The local llama-server (32k context) gets somewhat shorter tool results than the API.
-    result_cap = 6000 if local else 8000
+    # local: every result character is prompt the model has to read (~40 tok/s here),
+    # so results are compacted (tool_compact) and capped lower than on the API
+    result_cap = 3000 if local else 8000
     t0 = time.perf_counter()
     timeout = aiohttp.ClientTimeout(total=300, sock_read=180)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -564,6 +595,8 @@ async def _agent_stream(req: AgentChatRequest):
         yield _sse({"type": "meta", "model": model, "local": local, "effort": effort, "n_ctx": n_ctx})
         told_to_answer = False
         nudged = False
+        stored: dict[str, str] = {}  # full text of results cut for the model (read_tool_output)
+        last_call: tuple[str, str, bool] = ("", "", False)  # name, args, failed
         for step in range(MAX_STEPS + 1):
             use_tools = step < MAX_STEPS
             # Qwen's template only allows a system message first, so notes go in as user turns
@@ -709,10 +742,53 @@ async def _agent_stream(req: AgentChatRequest):
                 # DeepSeek's thinking mode needs the reasoning sent back inside a tool-call turn.
                 assistant["reasoning_content"] = reasoning
             messages.append(assistant)
-            for tc in assistant["tool_calls"]:
+
+            async def _quick(name: str, args: str) -> str:
+                if name == "read_tool_output":
+                    try:
+                        a = json.loads(args or "{}")
+                        a = str(a.get("arg", "")) if isinstance(a, dict) else str(a)
+                    except Exception:
+                        a = args or ""
+                    return _read_stored(stored, a, result_cap)
+                return await _run_tool(name, args, cfg)
+
+            # several read-only lookups in one step: run them together (one round trip, not N)
+            # the page's tool log shows each one start and finish (with its time) as it happens
+            batch = assistant["tool_calls"]
+            pre: dict[str, str] = {}
+            if len(batch) > 1 and all(t["function"]["name"] in PARALLEL_TOOLS for t in batch):
+                started = time.perf_counter()
+                tasks = {}
+                for t in batch:
+                    yield _sse({"type": "tool_call", "id": t["id"], "name": t["function"]["name"],
+                                "args": t["function"]["arguments"], "parallel": len(batch)})
+                    tasks[asyncio.create_task(_quick(t["function"]["name"], t["function"]["arguments"]))] = t
+                pending = set(tasks)
+                while pending:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    for d in done:
+                        t = tasks[d]
+                        try:
+                            out = d.result()
+                        except Exception as exc:
+                            out = f"도구 오류: {exc}"
+                        pre[t["id"]] = out
+                        yield _sse({"type": "tool_result", "id": t["id"], "name": t["function"]["name"], "text": out[:3000],
+                                    "ms": round((time.perf_counter() - started) * 1000)})
+            for tc in batch:
                 name, args = tc["function"]["name"], tc["function"]["arguments"]
-                yield _sse({"type": "tool_call", "id": tc["id"], "name": name, "args": args})
-                if name == "terminal_run":
+                tool_t0 = time.perf_counter()
+                if tc["id"] not in pre:
+                    yield _sse({"type": "tool_call", "id": tc["id"], "name": name, "args": args})
+                if (name, args) == last_call[:2] and last_call[2]:
+                    # local models retry the exact call that just failed, 3-4 times
+                    result = "[차단] 방금 똑같은 호출이 실패했다. 같은 걸 다시 하지 말고 인자나 방법을 바꿔라 (다른 검색어·다른 링크·다른 도구)."
+                elif tc["id"] in pre:
+                    result = pre[tc["id"]]
+                elif name == "read_tool_output":
+                    result = await _quick(name, args)
+                elif name == "terminal_run":
                     result = ""
                     async for kind, val in _terminal(tc["id"], args, req.chat_id):
                         if kind == "ev":
@@ -730,8 +806,17 @@ async def _agent_stream(req: AgentChatRequest):
                     result = task.result()
                 else:
                     result = await _run_tool(name, args, cfg)
-                yield _sse({"type": "tool_result", "id": tc["id"], "name": name, "text": result[:3000]})
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result[:result_cap]})
+                if tc["id"] not in pre:
+                    yield _sse({"type": "tool_result", "id": tc["id"], "name": name, "text": result[:3000],
+                                "ms": round((time.perf_counter() - tool_t0) * 1000)})
+                last_call = (name, args, bool(_FAILED.search(result[:200])))
+                full = compact_tool_result(result, 10**9, name)  # lossless part only
+                short = compact_tool_result(result, result_cap, name)
+                if short != full and name != "read_tool_output":
+                    key = f"r{len(stored) + 1}"
+                    stored[key] = full
+                    short += f"\n[{key}: 전체 {len(full)}자 중 일부만 보임. 잘린 부분이 꼭 필요하면 read_tool_output('{key} 시작위치')]"
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": short})
     yield _sse({"type": "done", "seconds": round(time.perf_counter() - t0, 1), "steps": MAX_STEPS})
 
 
@@ -1010,6 +1095,39 @@ async def agent_job(job_id: str, request: Request, start: int = Query(0, alias="
         raise HTTPException(status_code=404, detail="no such job")
     _jlog(f"job {job_id} rejoin from {_who(request)} at event {start}/{len(job.events)}{' (finished)' if job.done else ''}")
     return _stream(_tail(job, start, _who(request)))
+
+
+@router.get("/api/agent/live")
+async def agent_live(request: Request):
+    """Live view of the agent's browser page: CDP screencast frames (JPEG, base64) plus click/
+    type marks. Runs only while a panel holds this stream open."""
+    b = _deps.get("browser")
+    if b is None:
+        raise HTTPException(404, "no browser")
+
+    async def gen():
+        q = b.cast_subscribe()
+        last_sync = 0.0
+        try:
+            yield ": live\n\n"
+            while not await request.is_disconnected():
+                if time.monotonic() - last_sync > 1.0:  # pick up a newly opened or switched tab
+                    last_sync = time.monotonic()
+                    await b.cast_sync()
+                    if not b.cast_active:
+                        yield _sse({"type": "idle"})
+                try:
+                    ev = await asyncio.wait_for(q.get(), 1.0)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                yield _sse(ev)
+        finally:
+            b.cast_unsubscribe(q)
+            await b.cast_sync()  # last panel closed: stop the screencast
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @router.post("/api/agent/jobs/{job_id}/stop")

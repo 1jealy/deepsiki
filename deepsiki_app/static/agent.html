@@ -40,14 +40,21 @@
     </main>
     <section class="screen" aria-label="작업 화면">
       <div class="screen-head">
-        <strong>작업 화면</strong>
+        <div class="tabs" role="tablist" aria-label="작업 화면 보기">
+          <button id="tab-browser" class="tab" role="tab" type="button" aria-selected="true" aria-controls="pane-browser">브라우저</button>
+          <button id="tab-tools" class="tab" role="tab" type="button" aria-selected="false" aria-controls="pane-tools">도구 로그</button>
+        </div>
         <span class="state" id="screen-state"></span>
         <button id="screen-close" class="btn" type="button" aria-label="작업 화면 닫기">닫기</button>
       </div>
-      <div class="screen-body">
+      <div class="screen-body" id="pane-browser" role="tabpanel" aria-labelledby="tab-browser">
         <div class="screen-empty" id="screen-empty">브라우저 도구를 쓰면 딥식이가 보고 있는 페이지가 여기에 실시간으로 떠요.</div>
-        <img id="screen-img" alt="딥식이가 작업 중인 브라우저 화면" hidden />
+        <canvas id="screen-canvas" aria-label="딥식이가 작업 중인 브라우저 화면" hidden></canvas>
         <div class="screen-meta" id="screen-meta"></div>
+      </div>
+      <div class="screen-body" id="pane-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>
+        <div class="screen-empty" id="tools-empty">이번 답에서 쓴 도구와 터미널 출력이 여기에 실시간으로 쌓여요.</div>
+        <ol class="toollog" id="toollog"></ol>
       </div>
     </section>
   </div>

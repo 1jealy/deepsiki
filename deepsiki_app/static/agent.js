@@ -17,26 +17,163 @@
   const thread = $("thread"), log = $("log"), input = $("input"), sendBtn = $("send");
   const chatList = $("chat-list"), effortSel = $("effort"), modelLabel = $("model-label");
   const speedEl = $("speed"), shell = $("shell"), screenToggle = $("screen-toggle");
-  const screenImg = $("screen-img"), screenMeta = $("screen-meta"), screenEmpty = $("screen-empty"), screenState = $("screen-state");
+  const canvas = $("screen-canvas"), screenMeta = $("screen-meta"), screenEmpty = $("screen-empty"), screenState = $("screen-state");
+  const ctx2d = canvas.getContext("2d");
+  const SCREEN_TOOLS = new Set(["browser_read", "browser_goal", "youtube_play", "launch_app", "devtools_console",
+    "devtools_network", "devtools_dom", "devtools_eval", "devtools_storage", "devtools_sources", "devtools_perf",
+    "devtools_security", "devtools_websocket", "devtools_replay", "devtools_element"]);
 
   // ---------- work screen (live view of the browser the agent drives) ----------
+  // While the panel is open on the browser tab, /api/agent/live streams the page as a CDP
+  // screencast (JPEG frames) plus click/type marks; closing the panel closes the stream and the
+  // server stops the screencast. Frames are decoded to an ImageBitmap that is closed once a
+  // newer one replaces it, and a frame that arrives while one is decoding replaces the waiting one.
   let screenUserClosed = false;
+  let live = null, frame = null, frameW = 0, pendingFrame = null, decoding = false, marks = [], markRaf = 0;
   function setScreenOpen(open) {
     shell.classList.toggle("with-screen", open);
     screenToggle.setAttribute("aria-pressed", String(open));
+    syncLive();
   }
-  function showScreen(ev) {
-    screenImg.src = ev.image;
-    screenImg.hidden = false;
-    screenEmpty.hidden = true;
+  function screenOpen() { return shell.classList.contains("with-screen"); }
+  function setMeta(url, title) {
     screenMeta.innerHTML = "";
+    if (!url) return;
     const a = document.createElement("a");
-    a.href = ev.url;
+    a.href = url;
     a.target = "_blank";
     a.rel = "noopener";
-    a.textContent = ev.title || ev.url;
+    a.textContent = title || url;
     screenMeta.append(a);
-    if (!screenUserClosed) setScreenOpen(true);
+  }
+  function draw() {
+    if (!frame) return;
+    if (canvas.width !== frame.width || canvas.height !== frame.height) {
+      canvas.width = frame.width;
+      canvas.height = frame.height;
+    }
+    ctx2d.drawImage(frame, 0, 0);
+    const now = performance.now();
+    marks = marks.filter((m) => now - m.t < 1000);
+    const k = frameW ? canvas.width / frameW : 1;
+    for (const m of marks) {
+      const a = 1 - (now - m.t) / 1000, x = m.x * k, y = m.y * k;
+      ctx2d.globalAlpha = a;
+      ctx2d.strokeStyle = "#4c8dff";
+      ctx2d.fillStyle = "rgba(76,141,255,0.25)";
+      ctx2d.lineWidth = 3;
+      ctx2d.beginPath();
+      ctx2d.arc(x, y, 10 + 14 * (1 - a), 0, Math.PI * 2);
+      ctx2d.fill();
+      ctx2d.stroke();
+      if (m.text) {
+        const label = `${m.kind === "type" ? "입력" : m.kind === "hover" ? "가리키기" : "클릭"}: ${m.text}`;
+        ctx2d.font = "bold 14px sans-serif";
+        const w = ctx2d.measureText(label).width + 12;
+        const lx = Math.min(Math.max(4, x + 16), canvas.width - w - 4), ly = Math.max(4, y - 30);
+        ctx2d.fillStyle = "rgba(17,18,20,0.85)";
+        ctx2d.fillRect(lx, ly, w, 22);
+        ctx2d.fillStyle = "#fff";
+        ctx2d.fillText(label, lx + 6, ly + 16);
+      }
+      ctx2d.globalAlpha = 1;
+    }
+    if (marks.length && !markRaf) markRaf = requestAnimationFrame(() => { markRaf = 0; draw(); });
+  }
+  async function decode(src, w) {
+    if (decoding) { pendingFrame = { src, w }; return; }
+    decoding = true;
+    try {
+      const blob = typeof src === "string" ? await (await fetch(src)).blob() : src;
+      const bmp = await createImageBitmap(blob);
+      if (frame) frame.close();
+      frame = bmp;
+      frameW = w || bmp.width;
+      canvas.hidden = false;
+      screenEmpty.hidden = true;
+      draw();
+    } catch { /* a bad frame: wait for the next */ }
+    decoding = false;
+    if (pendingFrame) { const p = pendingFrame; pendingFrame = null; decode(p.src, p.w); }
+  }
+  function b64Blob(b64) {
+    const bin = atob(b64), u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return new Blob([u], { type: "image/jpeg" });
+  }
+  function syncLive() {
+    const want = screenOpen() && !document.hidden && $("tab-browser").getAttribute("aria-selected") === "true";
+    if (want && !live) {
+      live = new EventSource("/api/agent/live");
+      live.onmessage = (m) => {
+        const ev = JSON.parse(m.data);
+        if (ev.type === "frame") decode(b64Blob(ev.data), ev.w);
+        else if (ev.type === "action") { marks.push({ ...ev, t: performance.now() }); draw(); }
+        else if (ev.type === "page") setMeta(ev.url, ev.title);
+      };
+    } else if (!want && live) {
+      live.close();
+      live = null;
+      pendingFrame = null;
+    }
+  }
+  function showScreen(ev) {  // polled screenshot: only sent while no live stream is open
+    decode(ev.image, 0);
+    setMeta(ev.url, ev.title);
+    if (!screenUserClosed && !screenOpen()) setScreenOpen(true);
+  }
+  function selectTab(name) {
+    for (const t of ["browser", "tools"]) {
+      $(`tab-${t}`).setAttribute("aria-selected", String(t === name));
+      $(`pane-${t}`).hidden = t !== name;
+    }
+    syncLive();
+  }
+
+  // ---------- tool log tab: every tool of the current answer, its time and terminal output ----------
+  const toolLog = $("toollog"), toolsEmpty = $("tools-empty"), logRows = {};
+  let tick = 0;
+  const fmtMs = (ms) => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}초`);
+  function logStart(ev) {
+    const li = document.createElement("li");
+    li.className = "run" + (ev.parallel ? " par" : "");
+    li.innerHTML = `<div class="row"><span class="nm"></span><span class="ar"></span><span class="tm">실행 중</span></div>`;
+    li.querySelector(".nm").textContent = TOOL_NAMES[ev.name] || ev.name;
+    li.querySelector(".ar").textContent = toolArg(ev.args);
+    li.querySelector(".ar").title = toolArg(ev.args);
+    toolLog.append(li);
+    toolsEmpty.hidden = true;
+    logRows[ev.id] = { li, t0: performance.now() };
+    if (!tick) tick = setInterval(() => {
+      let running = 0;
+      for (const r of Object.values(logRows)) {
+        if (!r.li.classList.contains("run")) continue;
+        running++;
+        r.li.querySelector(".tm").textContent = `${((performance.now() - r.t0) / 1000).toFixed(1)}초…`;
+      }
+      if (!running) { clearInterval(tick); tick = 0; }
+    }, 250);
+    if (SCREEN_TOOLS.has(ev.name) && !screenUserClosed && !screenOpen()) setScreenOpen(true);
+  }
+  function logOutput(id, text) {
+    const r = logRows[id];
+    if (!r) return;
+    let pre = r.li.querySelector("pre");
+    if (!pre) { pre = document.createElement("pre"); r.li.append(pre); }
+    pre.textContent = (pre.textContent + text).slice(-20000);  // keep the latest ~20k characters
+    pre.scrollTop = pre.scrollHeight;
+  }
+  function logEnd(ev) {
+    const r = logRows[ev.id];
+    if (!r) return;
+    r.li.classList.remove("run");
+    const ms = ev.ms ?? Math.round(performance.now() - r.t0);
+    r.li.querySelector(".tm").textContent = fmtMs(ms);
+  }
+  function logReset() {
+    toolLog.textContent = "";
+    for (const k of Object.keys(logRows)) delete logRows[k];
+    toolsEmpty.hidden = false;
   }
   function setScreenLive(live) {
     screenState.textContent = live ? "작업 중" : "";
@@ -485,6 +622,7 @@
   // connection (screen locked, app switched, network blip) only means reconnecting and
   // asking for the events after the last one seen.
   async function follow(c, reply, open) {
+    logReset();  // the tool log tab shows the answer being written
     const w = thread.lastElementChild;
     const body = w.querySelector(".body"); // renderThread drew the reply already
     let think = null, thinkStart = 0;
@@ -540,6 +678,7 @@
           if (term) d.open = true;  // a terminal shows its output as it runs
           w.insertBefore(d, body);
           toolEls[ev.id] = { d, step };
+          logStart(ev);
           // text written before a tool call is a preface; keep it but start the answer fresh
           if (reply.content.trim()) { reply.content += "\n\n"; }
         }
@@ -564,6 +703,7 @@
         document.title = "딥식이 에이전트";
       } else if (ev.type === "terminal_output") {
         const t = toolEls[ev.id];
+        logOutput(ev.id, ev.text);
         if (t) {
           const inner = t.d.querySelector(".inner");
           inner.textContent += ev.text;
@@ -571,6 +711,7 @@
         }
       } else if (ev.type === "tool_result") {
         setScreenLive(false);
+        logEnd(ev);
         const t = toolEls[ev.id];
         if (t) {
           t.step.result = ev.text;
@@ -680,6 +821,9 @@
     setScreenOpen(open);
   });
   $("screen-close").addEventListener("click", () => { screenUserClosed = true; setScreenOpen(false); });
+  $("tab-browser").addEventListener("click", () => selectTab("browser"));
+  $("tab-tools").addEventListener("click", () => selectTab("tools"));
+  document.addEventListener("visibilitychange", syncLive);
   effortSel.value = localStorage.getItem("deepsiki_agent_effort") || "high";
   effortSel.addEventListener("change", () => localStorage.setItem("deepsiki_agent_effort", effortSel.value));
 

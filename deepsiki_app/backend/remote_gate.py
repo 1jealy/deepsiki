@@ -28,7 +28,7 @@ TAILNETS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:11
 DENY_LOG = Path(__file__).resolve().parent.parent / "data" / "remote_gate.log"
 COOKIE = "deepsiki_agent"
 # what a remote device may reach once logged in
-REMOTE_PATHS = ("/agent", "/static/agent.js", "/static/agent/agent.css", "/api/agent/chat")
+REMOTE_PATHS = ("/agent", "/static/agent.js", "/static/agent/agent.css", "/api/agent/chat", "/api/agent/live")
 REMOTE_PREFIXES = ("/api/agent/chats", "/api/agent/jobs", "/api/agent/approve")  # shared conversations, running answers
 # /remote: talk to the desktop Deepsiki from a phone or iPad. The mic needs HTTPS, which
 # `tailscale serve` gives at https://<pc>.<tailnet>.ts.net (uvicorn reads the real client IP

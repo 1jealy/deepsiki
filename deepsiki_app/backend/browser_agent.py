@@ -272,6 +272,91 @@ class BrowserAgentManager:
         # DevTools-style logs per page (agent mode's devtools tools), filled by listeners
         self._devlogs: dict[int, dict[str, Any]] = {}
         self._watched_context: Any = None
+        # live view (agent page's side panel): one CDP screencast on the agent's page while
+        # at least one panel is open; frames and click/type marks go to every open panel
+        self._cast_subs: set[asyncio.Queue] = set()
+        self._cast_page: Any = None
+        self._cast_cdp: Any = None
+        self._cast_size = (0, 0)
+
+    # ---------- live view
+    @property
+    def cast_active(self) -> bool:
+        return bool(self._cast_subs) and self._cast_cdp is not None
+
+    def cast_subscribe(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=4)
+        self._cast_subs.add(q)
+        return q
+
+    def cast_unsubscribe(self, q: asyncio.Queue) -> None:
+        self._cast_subs.discard(q)
+
+    def _cast_emit(self, ev: dict[str, Any]) -> None:
+        for q in list(self._cast_subs):
+            if q.full():  # a slow panel skips old frames instead of queueing them up
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            q.put_nowait(ev)
+
+    def _mark(self, kind: str, x: float, y: float, text: str = "") -> None:
+        """Click/type position (CSS px in the page's viewport) for the live view's marker."""
+        if self._cast_subs:
+            self._cast_emit({"type": "action", "kind": kind, "x": round(x), "y": round(y), "text": text[:60]})
+
+    async def cast_sync(self) -> None:
+        """Run the screencast on the agent's current page while a panel is open; stop it when
+        the last panel closes or move it when the agent switches tabs."""
+        page = self._page
+        try:
+            if page is not None and page.is_closed():
+                page = None
+        except Exception:
+            page = None
+        want = page if self._cast_subs else None
+        if want is self._cast_page and (want is None or self._cast_cdp is not None):
+            return
+        await self._cast_stop()
+        if want is None:
+            return
+        try:
+            cdp = await want.context.new_cdp_session(want)
+
+            def on_frame(p: dict[str, Any]) -> None:
+                asyncio.create_task(self._cast_ack(cdp, p.get("sessionId")))
+                meta = p.get("metadata") or {}
+                self._cast_emit({"type": "frame", "data": p.get("data", ""),
+                                 "w": meta.get("deviceWidth", 0), "h": meta.get("deviceHeight", 0)})
+
+            cdp.on("Page.screencastFrame", on_frame)
+            await cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 60, "maxWidth": 960,
+                                                    "maxHeight": 960, "everyNthFrame": 2})
+            self._cast_page, self._cast_cdp = want, cdp
+            self._cast_emit({"type": "page", "url": want.url or "", "title": (await want.title())[:80]})
+        except Exception:
+            self._cast_page, self._cast_cdp = None, None
+
+    @staticmethod
+    async def _cast_ack(cdp: Any, session_id: Any) -> None:
+        try:
+            await cdp.send("Page.screencastFrameAck", {"sessionId": session_id})
+        except Exception:
+            pass
+
+    async def _cast_stop(self) -> None:
+        cdp, self._cast_cdp, self._cast_page = self._cast_cdp, None, None
+        if cdp is None:
+            return
+        try:
+            await cdp.send("Page.stopScreencast")
+        except Exception:
+            pass
+        try:
+            await cdp.detach()
+        except Exception:
+            pass
 
     async def close(self) -> None:
         try:
@@ -1237,6 +1322,7 @@ class BrowserAgentManager:
                             idx,
                         )
                         if box and box["w"] > 2 and box["h"] > 2:
+                            self._mark(kind, box["x"], box["y"], label)
                             if kind == "hover":
                                 await page.mouse.move(box["x"], box["y"], steps=6)
                             else:
@@ -1272,6 +1358,7 @@ class BrowserAgentManager:
                         if not info or info.get("blocked"):
                             history_log.append("type blocked (password/missing)")
                             continue
+                        self._mark("type", info["x"], info["y"], txt)
                         await page.mouse.click(info["x"], info["y"])
                         await page.keyboard.press("Control+a")
                         await page.keyboard.press("Backspace")

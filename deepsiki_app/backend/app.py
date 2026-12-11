@@ -2817,6 +2817,7 @@ agent_mode.init(
     static_dir=STATIC_DIR,
     screenshot=_browser_agent.screenshot_jpeg,
     data_dir=DATA_DIR,
+    browser=_browser_agent,
 )
 app.include_router(agent_mode.router)
 
