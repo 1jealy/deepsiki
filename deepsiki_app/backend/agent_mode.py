@@ -799,6 +799,8 @@ async def _agent_stream(req: AgentChatRequest):
                 payload.update(top_p=0.8, top_k=20, min_p=0.0)
                 if slot is not None:
                     payload["id_slot"] = slot
+                # prompt-reading progress while the server reads (the page shows "읽는 중 n/m")
+                payload["return_progress"] = True
             else:
                 if effort == "off":
                     payload["thinking"] = {"type": "disabled"}
@@ -831,6 +833,13 @@ async def _agent_stream(req: AgentChatRequest):
                         try:
                             chunk = json.loads(data)
                         except Exception:
+                            continue
+                        pp = chunk.get("prompt_progress")
+                        if pp:
+                            # sent once per batch read; not a generated token
+                            cached = int(pp.get("cache") or 0)
+                            yield _sse({"type": "reading", "done": max(0, int(pp.get("processed") or 0) - cached),
+                                        "total": max(0, int(pp.get("total") or 0) - cached), "cached": cached})
                             continue
                         timings = chunk.get("timings") or {}
                         if timings.get("predicted_per_second"):

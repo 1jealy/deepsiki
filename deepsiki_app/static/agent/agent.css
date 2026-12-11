@@ -95,6 +95,8 @@ summary.live { color: var(--text); animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: 0.45; } }
 .msg.assistant > details:last-of-type { margin-bottom: 12px; }
 .stat { color: var(--muted); font-size: 12px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+.stat.reading { animation: pulse 1.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .stat.reading { animation: none; } }
 .error { margin-top: 8px; padding: 8px 12px; border-radius: 8px; background: var(--error-bg); color: var(--error); font-size: 13px; }
 
 /* markdown */

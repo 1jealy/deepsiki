@@ -692,7 +692,36 @@
       note.textContent = text;
     };
 
+    // "읽는 중 n / m토큰 · s초" while the model reads a long prompt (tool results, a long chat):
+    // otherwise those seconds look like the answer froze
+    let readEl = null, readStart = 0, readTimer = 0, readInfo = null;
+    const readPaint = () => {
+      if (!readEl) return;
+      const sec = Math.round((performance.now() - readStart) / 1000);
+      readEl.textContent = `읽는 중 ${readInfo.done.toLocaleString()} / ${readInfo.total.toLocaleString()}토큰${sec ? ` · ${sec}초` : ""}`;
+    };
+    const readShow = (ev) => {
+      if (!readEl) {
+        if (ev.total < 300 || ev.done >= ev.total) return;  // short reads finish before anyone notices
+        readEl = el("div", "stat reading");
+        w.append(readEl);
+        readStart = performance.now();
+        readTimer = setInterval(readPaint, 500);
+      }
+      readInfo = ev;
+      readPaint();
+      scroll();
+    };
+    const readHide = () => {
+      if (!readEl) return;
+      clearInterval(readTimer);
+      readEl.remove();
+      readEl = null;
+    };
+
     function handle(ev) {
+      if (ev.type === "reading") { readShow(ev); return; }
+      if (!["job", "meta", "speed", "screen"].includes(ev.type)) readHide();
       if (ev.type === "job") {
         jobId = ev.id;
         if (reply.job !== ev.id) { reply.job = ev.id; save(c); }  // lets other devices pick it up
@@ -846,6 +875,7 @@
         }
       }
     } finally {
+      readHide();
       paint(true);
       log.removeEventListener("scroll", onScroll);
       log.removeEventListener("wheel", onWheel);
