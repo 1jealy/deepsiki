@@ -355,10 +355,19 @@
   function toolArg(args) {
     try { const a = JSON.parse(args || "{}"); return a.arg != null ? String(a.arg) : args; } catch { return args || ""; }
   }
-  // "Run this command?" under a terminal step; any device showing the answer can decide
+  // "Run this command?" under a terminal step (or a browser step in the logged-in Brave);
+  // any device showing the answer can decide. title / warning come from the server as text.
   function approvalBar(d, ev) {
     const bar = el("div", "approve");
-    const q = el("div", "approve-q", "이 명령을 실행할까요?");
+    const q = el("div", "approve-q");
+    q.textContent = ev.title || "이 명령을 실행할까요?";
+    let warn = null;
+    if (ev.warning) {
+      warn = el("div", "approve-warn");
+      warn.textContent = "⚠ " + ev.warning;
+      warn.style.cssText = "padding:6px 10px;border-radius:6px;font-size:12px;line-height:1.45;"
+        + "background:rgba(220,140,20,.14);border:1px solid rgba(220,140,20,.45);color:inherit;";
+    }
     const cmd = el("pre", "approve-cmd");
     cmd.textContent = ev.command;
     const row = el("div", "approve-row");
@@ -380,7 +389,8 @@
       return b;
     };
     row.append(mk("실행", "primary", "allow"), mk("이 대화에서 항상 허용", "", "always"), mk("거절", "danger", "deny"));
-    bar.append(q, cmd, row);
+    if (warn) bar.append(q, warn, cmd, row);
+    else bar.append(q, cmd, row);
     d.open = true;
     d.append(bar);
     document.title = "승인 필요 · 딥식이 에이전트";
