@@ -753,17 +753,33 @@
     }
   }
 
+  // Over Parsec the client's mic arrives as an extra input device on this PC, while the
+  // Windows default stays the PC's own mic. Prefer a Parsec mic whenever one is present,
+  // and follow it in or out as clients connect and disconnect (see "devicechange" below).
+  let micDeviceId = "";
+  async function pickMicDeviceId() {
+    try {
+      const inputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
+      const parsec = inputs.find((d) => /parsec/i.test(d.label));
+      return parsec ? parsec.deviceId : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
   async function startMic() {
     if (micActive) return;
     try {
-      micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
-      });
+      micDeviceId = await pickMicDeviceId();
+      const audio = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      };
+      if (micDeviceId) audio.deviceId = { exact: micDeviceId };
+      micStream = await navigator.mediaDevices.getUserMedia({ audio });
+      console.log("[mic] input:", micStream.getAudioTracks()[0]?.label || "default");
       micCtx = new (window.AudioContext || window.webkitAudioContext)();
       const src = micCtx.createMediaStreamSource(micStream);
       micNode = micCtx.createScriptProcessor(2048, 1, 1);
@@ -842,6 +858,9 @@
       src.connect(micNode);
       micNode.connect(micCtx.destination);
       micActive = true;
+      // Device names are hidden until the first capture is granted, so the Parsec mic can be
+      // missed on the very first start: look again now that the mic is open.
+      if (!micDeviceId) recheckMicDevice(300);
       micBtn.classList.add("listening");
       dockEl.classList.add("active");
       if (animator) animator.setEmotion("curious", "lean", 2500);
@@ -851,6 +870,20 @@
       showBubble("마이크 권한을 열 수 없어. 마이크 연결을 확인해 줄래?", "", 4000);
     }
   }
+
+  let micSwitchTimer = null;
+  function recheckMicDevice(delayMs = 800) {
+    clearTimeout(micSwitchTimer);
+    micSwitchTimer = setTimeout(async () => {
+      if (!micActive) return;
+      const want = await pickMicDeviceId();
+      if (want === micDeviceId) return;
+      console.log("[mic] input device changed, reopening mic", want ? "(Parsec)" : "(default)");
+      stopMic();
+      await startMic();
+    }, delayMs);
+  }
+  navigator.mediaDevices?.addEventListener?.("devicechange", () => recheckMicDevice());
 
   function stopMic() {
     micActive = false;
