@@ -2,7 +2,8 @@
 
 The server listens on every interface, but this gate decides who gets in:
 - this PC (127.0.0.1 / ::1): everything, as before;
-- Tailscale devices (100.64.0.0/10): only agent mode, and only after logging in;
+- Tailscale devices (100.64.0.0/10): only agent mode and the /remote mic page, and only after
+  logging in;
 - anyone else (the LAN, the internet): nothing.
 
 Agent mode can run JavaScript in the user's browser, launch apps and read the clipboard, so a
@@ -13,20 +14,28 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import html
 import ipaddress
 import secrets
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-TAILNET = ipaddress.ip_network("100.64.0.0/10")
+# Tailscale gives every device an IPv4 in 100.64.0.0/10 and an IPv6 in fd7a:115c:a1e0::/48
+TAILNETS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+DENY_LOG = Path(__file__).resolve().parent.parent / "data" / "remote_gate.log"
 COOKIE = "deepsiki_agent"
 # what a remote device may reach once logged in
 REMOTE_PATHS = ("/agent", "/static/agent.js", "/static/agent/agent.css", "/api/agent/chat")
 REMOTE_PREFIXES = ("/api/agent/chats", "/api/agent/jobs", "/api/agent/approve")  # shared conversations, running answers
+# /remote: talk to the desktop Deepsiki from a phone or iPad. The mic needs HTTPS, which
+# `tailscale serve` gives at https://<pc>.<tailnet>.ts.net (uvicorn reads the real client IP
+# from its X-Forwarded-For, so those requests still land here as Tailscale devices).
+REMOTE_PATHS += ("/remote", "/api/stt", "/api/remote/say", "/api/remote/stop")
+# pages a login may return to (anything else falls back to agent mode)
+LOGIN_NEXT = ("/agent", "/remote")
 
 _fails: dict[str, list[float]] = {}
 
@@ -37,9 +46,22 @@ def _is_local(host: str) -> bool:
 
 def _is_tailnet(host: str) -> bool:
     try:
-        return ipaddress.ip_address(host) in TAILNET
+        ip = ipaddress.ip_address(host)
     except ValueError:
         return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in TAILNETS)
+
+
+def _deny(host: str, path: str, why: str) -> Response:
+    # one line per refusal, so "Forbidden" on a phone can be traced to its address and path
+    try:
+        with DENY_LOG.open("a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {why} {host} {path}\n")
+    except OSError:
+        pass
+    return Response("Forbidden", status_code=403)
 
 
 def ensure_secrets(load: Callable[[], dict[str, Any]], save: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
@@ -81,6 +103,7 @@ _LOGIN_PAGE = """<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8">
  p{margin:0;color:#ff7b72;font-size:13px}
 </style></head><body>
 <form method="post" action="/agent/login">
+ <input type="hidden" name="next" value="__NEXT__">
  <h1>딥식이 에이전트</h1>
  <input type="password" name="password" placeholder="비밀번호" autocomplete="current-password" autofocus required>
  <button type="submit">들어가기</button>
@@ -96,40 +119,47 @@ def install(app: Any, load_settings: Callable[[], dict[str, Any]]) -> None:
             return await call_next(request)
         path = request.url.path
         if not _is_tailnet(host):
-            return Response("Forbidden", status_code=403)
+            return _deny(host, path, "not-tailnet")
         if path == "/agent/login":
             return await call_next(request)
         if path not in REMOTE_PATHS and not path.startswith(REMOTE_PREFIXES):
-            return Response("Forbidden", status_code=403)
+            return _deny(host, path, "path-not-allowed")
         cfg = load_settings()
         token = request.cookies.get(COOKIE, "")
         if not token or not hmac.compare_digest(token, _session_token(cfg)):
-            if path == "/agent":
-                return RedirectResponse("/agent/login", status_code=303)
+            if path in LOGIN_NEXT:
+                return RedirectResponse(f"/agent/login?next={path}", status_code=303)
             return JSONResponse({"detail": "login required"}, status_code=401)
         return await call_next(request)
 
+    def _page(msg: str, next_path: str) -> str:
+        return _LOGIN_PAGE.replace("__MSG__", msg).replace("__NEXT__", next_path if next_path in LOGIN_NEXT else "/agent")
+
     @app.get("/agent/login")
-    async def login_page():
-        return HTMLResponse(_LOGIN_PAGE.replace("__MSG__", ""), headers={"Cache-Control": "no-store"})
+    async def login_page(next: str = "/agent"):
+        return HTMLResponse(_page("", next), headers={"Cache-Control": "no-store"})
 
     @app.post("/agent/login")
     async def login(request: Request):
         host = request.client.host if request.client else ""
         if _too_many_fails(host):
             msg = "<p>실패가 너무 많아요. 10분 뒤에 다시 시도하세요.</p>"
-            return HTMLResponse(_LOGIN_PAGE.replace("__MSG__", msg), status_code=429)
+            return HTMLResponse(_page(msg, "/agent"), status_code=429)
         form = await request.body()
         from urllib.parse import parse_qs
 
-        given = (parse_qs(form.decode("utf-8", "ignore")).get("password") or [""])[0]
+        fields = parse_qs(form.decode("utf-8", "ignore"))
+        given = (fields.get("password") or [""])[0]
+        next_path = (fields.get("next") or ["/agent"])[0]
+        if next_path not in LOGIN_NEXT:
+            next_path = "/agent"
         cfg = load_settings()
         if not hmac.compare_digest(given.encode(), str(cfg.get("remote_access_password") or "").encode()):
             _fails.setdefault(host, []).append(time.time())
             msg = "<p>비밀번호가 맞지 않아요.</p>"
-            return HTMLResponse(_LOGIN_PAGE.replace("__MSG__", html.escape(msg) and msg), status_code=401)
+            return HTMLResponse(_page(msg, next_path), status_code=401)
         _fails.pop(host, None)
-        resp = RedirectResponse("/agent", status_code=303)
+        resp = RedirectResponse(next_path, status_code=303)
         resp.set_cookie(
             COOKIE, _session_token(cfg), max_age=30 * 24 * 3600, httponly=True, samesite="strict", path="/"
         )
