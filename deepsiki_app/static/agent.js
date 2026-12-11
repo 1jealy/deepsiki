@@ -652,12 +652,30 @@
     let think = null, thinkStart = 0;
     const toolEls = {};
     let seen = 0, finished = false, note = null;
-    // Follow the bottom only while the reader is there: decided by their own scrolling, not by
-    // how much the last token grew the page (that left the view jumping between the two).
+    // Follow the bottom only while the reader is there. Any move up lets go at once: the wheel
+    // scrolls smoothly over several frames, and the first frames (a few pixels) used to still
+    // count as "at the bottom", so the next redraw pulled the view back down. Following starts
+    // again only when the reader scrolls down to the bottom themselves.
     let pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 160;
-    const onScroll = () => { pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 60; };
+    let lastTop = log.scrollTop;
+    const onScroll = () => {
+      const top = log.scrollTop;
+      if (top < lastTop - 1) pinned = false;
+      else if (top > lastTop && log.scrollHeight - top - log.clientHeight < 40) pinned = true;
+      lastTop = top;
+    };
+    const onWheel = (e) => { if (e.deltaY < 0) pinned = false; };
+    const onKey = (e) => {
+      if (["PageUp", "ArrowUp", "Home"].includes(e.key) && !/^(TEXTAREA|INPUT|SELECT)$/.test(e.target.tagName)) pinned = false;
+    };
     log.addEventListener("scroll", onScroll, { passive: true });
-    const scroll = () => { if (pinned) log.scrollTop = log.scrollHeight; };
+    log.addEventListener("wheel", onWheel, { passive: true });
+    window.addEventListener("keydown", onKey);
+    const scroll = () => {
+      // moved up since the last pull (scrollbar, touch, keys), even if its scroll event is still due
+      if (log.scrollTop < lastTop - 1) pinned = false;
+      if (pinned) { log.scrollTop = log.scrollHeight; lastTop = log.scrollTop; }
+    };
     // The answer is redrawn at most once a frame, and while it streams only finished lines are
     // drawn as markdown: a half-written table row or a header still waiting for its |---| line
     // used to flip between a table and a paragraph with every token, shaking the page.
@@ -830,6 +848,8 @@
     } finally {
       paint(true);
       log.removeEventListener("scroll", onScroll);
+      log.removeEventListener("wheel", onWheel);
+      window.removeEventListener("keydown", onKey);
       for (const s of reply.steps) delete s.el;
       delete reply.live;
       controller = null;
