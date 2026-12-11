@@ -277,7 +277,8 @@ class BrowserAgentManager:
         self._cast_subs: set[asyncio.Queue] = set()
         self._cast_page: Any = None
         self._cast_cdp: Any = None
-        self._cast_size = (0, 0)
+        self._cast_last: Optional[dict[str, Any]] = None  # newest frame, for a panel that opens later
+        self._cast_at = 0.0  # when it arrived (monotonic)
 
     # ---------- live view
     @property
@@ -287,12 +288,16 @@ class BrowserAgentManager:
     def cast_subscribe(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=4)
         self._cast_subs.add(q)
+        if self._cast_last is not None and self._cast_cdp is not None:
+            q.put_nowait(self._cast_last)
         return q
 
     def cast_unsubscribe(self, q: asyncio.Queue) -> None:
         self._cast_subs.discard(q)
 
     def _cast_emit(self, ev: dict[str, Any]) -> None:
+        if ev.get("type") == "frame":
+            self._cast_last, self._cast_at = ev, time.monotonic()
         for q in list(self._cast_subs):
             if q.full():  # a slow panel skips old frames instead of queueing them up
                 try:
@@ -338,6 +343,26 @@ class BrowserAgentManager:
         except Exception:
             self._cast_page, self._cast_cdp = None, None
 
+    async def cast_refresh(self) -> None:
+        """The screencast sends frames only when the page repaints (and none for a tab in the
+        background): with nothing new for 3s, send one small still instead."""
+        cdp = self._cast_cdp
+        if cdp is None or time.monotonic() - self._cast_at < 3.0:
+            return
+        self._cast_at = time.monotonic()
+        try:
+            m = await cdp.send("Page.getLayoutMetrics")
+            vp = m.get("cssLayoutViewport") or m.get("layoutViewport") or {}
+            w, h = vp.get("clientWidth") or 1280, vp.get("clientHeight") or 720
+            shot = await cdp.send("Page.captureScreenshot", {
+                "format": "jpeg", "quality": 60,
+                "clip": {"x": vp.get("pageX", 0), "y": vp.get("pageY", 0), "width": w, "height": h,
+                         "scale": min(1.0, 960 / w)}})
+            if cdp is self._cast_cdp:
+                self._cast_emit({"type": "frame", "data": shot.get("data", ""), "w": w, "h": h})
+        except Exception:
+            pass
+
     @staticmethod
     async def _cast_ack(cdp: Any, session_id: Any) -> None:
         try:
@@ -347,6 +372,7 @@ class BrowserAgentManager:
 
     async def _cast_stop(self) -> None:
         cdp, self._cast_cdp, self._cast_page = self._cast_cdp, None, None
+        self._cast_last, self._cast_at = None, 0.0
         if cdp is None:
             return
         try:

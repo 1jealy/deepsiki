@@ -1114,6 +1114,7 @@ async def agent_live(request: Request):
                 if time.monotonic() - last_sync > 1.0:  # pick up a newly opened or switched tab
                     last_sync = time.monotonic()
                     await b.cast_sync()
+                    await b.cast_refresh()
                     if not b.cast_active:
                         yield _sse({"type": "idle"})
                 try:
