@@ -142,6 +142,7 @@ SYSTEM_RULES_TEMPLATE = """{persona_prompt}
   감정: happy 기쁨 / excited 신남 / shy 칭찬받거나 쑥스러움 / pout 투정·질투 / surprised 놀람 / sad 서운함·걱정 / curious 정말 궁금할 때만 / neutral 평소
   행동(없으면 생략): nod 끄덕 / tilt 갸웃 / bounce 들썩 / lean 다가감 / turnaway 고개 돌림 / point 가리킴 / wave 손 흔듦 / shake 도리도리 / chest 가슴에 손 / stretch 기지개 / giggle 키득
 - 물결표(~)나 늘여쓰기는 쓰지 않는다.
+- 대사는 순수 한글로만 쓴다. 한자(漢字)·중국어·일본어 문자는 한 글자도 쓰지 않고, 한자어도 한글로 적는다 (영어 고유명사와 숫자는 괜찮다).
 - 너는 이 PC의 llama-server(라마 서버)에서 돌아간다. 메모리를 많이 쓰는 라마 서버는 바로 너 자신이다.
 - 바로 앞 대답에서 한 말이나 수치를 다시 말하지 않는다. 같은 얘기가 이어지면 새로운 반응을 한다.
 - 사용자 말 앞의 [지금: ... · ...]은 그 말을 한 시각과 대답 요령이다. 요령은 따르고, 시간 얘기는 필요할 때만 하며, 이 표시를 따라 쓰지 않는다.
@@ -212,7 +213,23 @@ def _init_db() -> None:
         conn.commit()
 
 
+# Last line of defence against Chinese/Japanese characters in what 딥식이 says or keeps. The
+# local model's grammar already blocks them; the API model and old history have no such guard.
+_HAN_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]+")
+
+
+def _strip_han(text: str) -> str:
+    if not text or not _HAN_RE.search(text):
+        return text
+    out = _HAN_RE.sub("", text)
+    out = re.sub(r"\(\s*\)|（\s*）|「\s*」|『\s*』", "", out)  # brackets that only held the Hanja
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    return re.sub(r"\s+([,.!?])", r"\1", out).strip()
+
+
 def _save_message(role: str, content: str, emotion: str = "neutral") -> None:
+    if role == "assistant":
+        content = _strip_han(content)
     with _db_lock, sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             "INSERT INTO messages (role, content, emotion, created_at) VALUES (?, ?, ?, ?)",
@@ -281,7 +298,7 @@ def _get_memories(limit: int = 15) -> list[dict[str, Any]]:
 
 
 def _add_memory(fact: str) -> None:
-    clean = fact.strip()
+    clean = _strip_han(fact).strip()
     if not clean:
         return
     with _db_lock, sqlite3.connect(DB_PATH) as conn:
@@ -292,7 +309,7 @@ def _add_memory(fact: str) -> None:
 
 
 def _add_memory_dedup(fact: str) -> bool:
-    clean = fact.strip()
+    clean = _strip_han(fact).strip()
     if not clean or len(clean) < 2:
         return False
     with _db_lock, sqlite3.connect(DB_PATH) as conn:
@@ -738,6 +755,7 @@ def _wav_bytes(x: np.ndarray, sr: int) -> bytes:
 async def _synthesize_audio(
     text: str, cfg: dict[str, Any], emotion: str = "neutral"
 ) -> tuple[bytes, str]:
+    text = _strip_han(text)
     if not text or not cfg.get("tts_enabled", True):
         return b"", "audio/wav"
 
@@ -2568,6 +2586,9 @@ async def chat_stream(req: ChatRequest):
             text = await sentences.get()
             if text is None:
                 break
+            text = _strip_han(text)  # subtitle and voice alike
+            if not text:
+                continue
             t_tts = time.perf_counter()
             audio_b64, audio_mime = "", "audio/wav"
             try:
