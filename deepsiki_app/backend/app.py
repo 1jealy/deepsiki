@@ -375,9 +375,10 @@ def _get_stt_recognizer():
         return _stt_recognizer
     import sherpa_onnx
 
-    model_file = SENSEVOICE_DIR / "model.int8.onnx"
+    # Prefer the full-precision model (better accuracy); fall back to int8 if it's absent.
+    model_file = SENSEVOICE_DIR / "model.onnx"
     if not model_file.exists():
-        model_file = SENSEVOICE_DIR / "model.onnx"
+        model_file = SENSEVOICE_DIR / "model.int8.onnx"
     tokens_file = SENSEVOICE_DIR / "tokens.txt"
     if not model_file.exists() or not tokens_file.exists():
         raise FileNotFoundError(f"SenseVoiceSmall model not found in {SENSEVOICE_DIR}")
@@ -440,13 +441,46 @@ _STT_PUNCT_RE = re.compile(r"[\s.,!?;:~…·\-\"'“”‘’]+")
 _HANGUL_RE = re.compile(r"[가-힣]")
 
 
+def _highpass_1st_order(x: np.ndarray, sr: int, cutoff_hz: float = 70.0) -> np.ndarray:
+    """1st-order RC high-pass (pure numpy/python, no scipy): y[n] = a*(y[n-1] + x[n] - x[n-1])."""
+    if x.size == 0:
+        return x
+    rc = 1.0 / (2.0 * np.pi * cutoff_hz)
+    dt = 1.0 / float(sr)
+    a = rc / (rc + dt)
+    xs = x.tolist()
+    ys = [0.0] * len(xs)
+    prev_x = xs[0]
+    prev_y = 0.0
+    for i, xi in enumerate(xs):
+        prev_y = a * (prev_y + xi - prev_x)
+        prev_x = xi
+        ys[i] = prev_y
+    return np.asarray(ys, dtype=np.float32)
+
+
 def _transcribe_sync(raw: bytes) -> str:
     samples, sr = _decode_audio_bytes(raw)
     if samples.size < int(sr * 0.32):  # ignore < 0.32s clicks/pops
         return ""
+    samples = samples.astype(np.float32, copy=False)
+    # 1) DC offset removal
+    samples = samples - np.mean(samples)
+    # 2) ~70Hz high-pass: strips fan rumble / mains hum below the voice band
+    samples = _highpass_1st_order(samples, sr, 70.0)
+    # Gate on the cleaned signal but BEFORE normalisation, so gain can't lift silence past it.
     rms = float(np.sqrt(np.mean(samples * samples)))
     if rms < 0.008:  # ignore near-silence room hum
         return ""
+    # 3) Peak normalisation to 0.80, gain capped at 10x
+    peak = float(np.max(np.abs(samples)))
+    if peak > 1e-4:
+        gain = min(0.80 / peak, 10.0)
+        samples = samples * gain
+    # 4) 0.22s of silence on both ends so SenseVoice doesn't drop the first/last syllable
+    dur = samples.size / float(sr)  # spoken length, before padding
+    pad = int(sr * 0.22)
+    samples = np.pad(samples, (pad, pad)).astype(np.float32, copy=False)
     with _stt_lock:
         rec = _get_stt_recognizer()
         stream = rec.create_stream()
@@ -455,6 +489,7 @@ def _transcribe_sync(raw: bytes) -> str:
         text = stream.result.text.strip()
     # Strip any <|tag|> metadata emitted by SenseVoice
     text = re.sub(r"<\|[^|]+\|>", "", text).strip()
+    print(f"[deepsiki/stt] dur={dur:.2f}s rms={rms:.4f} text={text!r}")
     if not text:
         return ""
     low = text.lower().strip(" .,!?;:")
@@ -1570,8 +1605,11 @@ VOICE_SLOT = 0
 
 
 def _apply_local_sampling(payload: dict[str, Any]) -> None:
-    payload["temperature"] = min(float(payload.get("temperature") or 0.7), 0.7)
-    payload.update(top_p=0.8, top_k=20, min_p=0.0, grammar=LOCAL_NO_HAN_GRAMMAR, id_slot=VOICE_SLOT)
+    # temperature 0.6 + presence penalty 0.1: the same defaults the launcher gives llama-server
+    # (a per-request value would override the server's)
+    payload["temperature"] = min(float(payload.get("temperature") or 0.6), 0.6)
+    payload.update(top_p=0.8, top_k=20, min_p=0.0, presence_penalty=0.1,
+                   grammar=LOCAL_NO_HAN_GRAMMAR, id_slot=VOICE_SLOT)
 
 
 def _is_local_llm(cfg: dict[str, Any]) -> bool:
@@ -1810,7 +1848,7 @@ async def _execute_llm_tool(
         if n == "news_search" and not bool(cfg.get("web_search_enabled", True)):
             return "웹 검색 설정이 꺼져 있습니다."
         res = await agent_mode.run_tool_for_voice(n, a, cfg)
-        return res[:2500]
+        return compact_tool_result(res, 2500, n)
 
     if n == "agent":
         return await agent_mode.start_for_voice(a, _report_agent_result)
@@ -2769,6 +2807,7 @@ async def remote_stop():
 
 # Agent mode (/agent): text chat that thinks and calls tools on its own. See agent_mode.py.
 import agent_mode  # noqa: E402
+from tool_compact import compact_tool_result
 
 agent_mode.init(
     load_settings=_load_settings,

@@ -675,7 +675,7 @@
   let isCapturingSpeech = false;
   let speechChunks = [];
   let preRollChunks = [];
-  const PRE_ROLL_MAX_SAMPLES = 6400; // 400ms @ 16kHz
+  const PRE_ROLL_MAX_SAMPLES = 9600; // 600ms @ 16kHz (keeps the first syllable, e.g. "딥" of "딥식아")
   let preRollSamples = 0;
   let lastVoiceAt = 0;
   let speechStartAt = 0;
@@ -688,8 +688,15 @@
     const ratio = inputRate / 16000;
     const outLen = Math.floor(float32.length / ratio);
     const out = new Float32Array(outLen);
+    // Box-average each [round(i*ratio), round((i+1)*ratio)) span instead of point-sampling:
+    // picking every 3rd sample of 48kHz audio aliases 8-24kHz energy down into the speech band
+    // and smears consonants. Same decimator as remote.html's downsample().
     for (let i = 0; i < outLen; i++) {
-      out[i] = float32[Math.floor(i * ratio)];
+      const start = Math.round(i * ratio);
+      const end = Math.min(float32.length, Math.round((i + 1) * ratio));
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += float32[j];
+      out[i] = end > start ? sum / (end - start) : 0;
     }
     return out;
   }
@@ -917,15 +924,6 @@
   const browserSegBtns = Array.from(document.querySelectorAll(".browser-seg-btn"));
   const apiFields = document.getElementById("api-fields");
   const supertonicFields = document.getElementById("supertonic-fields");
-  const sovitsFields = document.getElementById("sovits-fields");
-  const setSovitsVoice = document.getElementById("set-sovits-voice");
-  const setSovitsText = document.getElementById("set-sovits-text");
-  const sovitsFile = document.getElementById("sovits-file");
-  const sovitsUploadStatus = document.getElementById("sovits-upload-status");
-  const btnSovitsUpload = document.getElementById("btn-sovits-upload");
-  const btnSovitsPreview = document.getElementById("btn-sovits-preview");
-  const btnSovitsText = document.getElementById("btn-sovits-text");
-  let sovitsVoices = [];
   const cdpFields = document.getElementById("cdp-fields");
   const setApiUrl = document.getElementById("set-api-url");
   const setApiModel = document.getElementById("set-api-model");
@@ -965,10 +963,6 @@
     const engine = settings.tts_engine || "supertonic";
     ttsSegBtns.forEach((b) => b.classList.toggle("active", b.dataset.engine === engine));
     if (supertonicFields) supertonicFields.classList.toggle("hidden", engine !== "supertonic");
-    if (sovitsFields) {
-      sovitsFields.classList.toggle("hidden", engine !== "sovits");
-      if (engine === "sovits") loadSovitsVoices();
-    }
     if (setSupertonicVoice) setSupertonicVoice.value = settings.supertonic_voice || "F1";
     if (setSupertonicSpeed) {
       const spd = Number(settings.supertonic_speed ?? 1.08);
@@ -1217,113 +1211,6 @@
     });
   });
 
-  // GPT-SoVITS voices: pick one, make one from any recording, or fix its transcript.
-  async function loadSovitsVoices(selectId) {
-    if (!setSovitsVoice) return;
-    try {
-      const data = await (await fetch("/api/voices")).json();
-      sovitsVoices = data.voices || [];
-      const current = selectId || settings.sovits_voice || data.current;
-      setSovitsVoice.innerHTML = "";
-      for (const v of sovitsVoices) {
-        const opt = document.createElement("option");
-        opt.value = v.id;
-        opt.textContent = v.label;
-        setSovitsVoice.appendChild(opt);
-      }
-      if (sovitsVoices.some((v) => v.id === current)) setSovitsVoice.value = current;
-      settings.sovits_voice = setSovitsVoice.value;
-      syncSovitsText();
-    } catch (err) {
-      console.warn("voice list error:", err);
-    }
-  }
-  function syncSovitsText() {
-    const v = sovitsVoices.find((x) => x.id === setSovitsVoice.value);
-    if (setSovitsText) setSovitsText.value = v ? v.text : "";
-  }
-  async function saveSovitsVoice(id) {
-    settings.sovits_voice = id;
-    await fetch("/api/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sovits_voice: id }),
-    });
-  }
-  if (setSovitsVoice) {
-    setSovitsVoice.addEventListener("change", () => {
-      syncSovitsText();
-      saveSovitsVoice(setSovitsVoice.value);
-    });
-  }
-  if (btnSovitsUpload && sovitsFile) {
-    btnSovitsUpload.addEventListener("click", () => sovitsFile.click());
-    sovitsFile.addEventListener("change", async () => {
-      const f = sovitsFile.files && sovitsFile.files[0];
-      sovitsFile.value = "";
-      if (!f) return;
-      btnSovitsUpload.disabled = true;
-      if (sovitsUploadStatus) sovitsUploadStatus.textContent = "만드는 중...";
-      try {
-        const form = new FormData();
-        form.append("file", f, f.name);
-        const res = await fetch("/api/voices/upload", { method: "POST", body: form });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || res.statusText);
-        settings.sovits_voice = data.id;
-        await loadSovitsVoices(data.id);
-        if (sovitsUploadStatus) sovitsUploadStatus.textContent = `완료 (${data.seconds}초)`;
-      } catch (err) {
-        if (sovitsUploadStatus) sovitsUploadStatus.textContent = `실패: ${err.message}`;
-      } finally {
-        btnSovitsUpload.disabled = false;
-      }
-    });
-  }
-  if (btnSovitsText && setSovitsText) {
-    btnSovitsText.addEventListener("click", async () => {
-      const text = setSovitsText.value.trim();
-      if (!text || !setSovitsVoice.value) return;
-      const res = await fetch(`/api/voices/${encodeURIComponent(setSovitsVoice.value)}/text`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        settings.sovits_voice = data.id;
-        await loadSovitsVoices(data.id);
-        btnSovitsText.textContent = "저장됨";
-        setTimeout(() => { btnSovitsText.textContent = "저장"; }, 1500);
-      }
-    });
-  }
-  if (btnSovitsPreview) {
-    btnSovitsPreview.addEventListener("click", async () => {
-      const orig = btnSovitsPreview.textContent;
-      btnSovitsPreview.disabled = true;
-      btnSovitsPreview.textContent = "...";
-      const line = "안녕! 이 목소리 어때? 나랑 잘 어울리는 것 같아?";
-      try {
-        const res = await fetch("/api/tts/preview", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ engine: "sovits", voice: setSovitsVoice.value, text: line }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          showSubtitle(line);
-          await playAudioBase64(data.audio_b64, data.audio_mime || "audio/wav");
-          scheduleSubtitleHide(2200);
-        }
-      } catch (err) {
-        console.warn("voice preview error:", err);
-      } finally {
-        btnSovitsPreview.disabled = false;
-        btnSovitsPreview.textContent = orig;
-      }
-    });
-  }
 
   if (setSupertonicSpeed) {
     setSupertonicSpeed.addEventListener("input", () => {
