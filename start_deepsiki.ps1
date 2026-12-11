@@ -188,9 +188,11 @@ if (-not $ready) {
 # 2.4. Cap llama-server's resident RAM. The model is mmapped, so its working set keeps growing
 # (21GB+) with clean model-file pages until the PC runs out of free RAM. A hard 12GB working-set
 # cap moves the excess to the standby list (still cached, counted as available) instead.
-# Measured 2026-12-10: free RAM 0.8GB -> 7.7GB, generation speed unchanged (~20 tok/s);
-# 10GB made prompt processing 10-15% slower. Applied after load so loading is not slowed.
-$LlamaWsCapGB = 12
+# Measured 2026-12-10: free RAM 0.8GB -> 7.7GB, generation speed unchanged (~20 tok/s).
+# Re-measured 2026-12-11 (32k context, 2 slots; ~6.6GB of it is real working memory):
+# 12GB and 10GB run the same (~17-19 tok/s, prompt ~42 tok/s) and 10GB frees ~1.6GB more;
+# 9GB and 8GB read prompts ~25% slower. Applied after load so loading is not slowed.
+$LlamaWsCapGB = 10
 if ($UseLocalLlm -and $ready) {
     try {
         Add-Type -ErrorAction Stop @"
