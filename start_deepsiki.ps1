@@ -34,12 +34,26 @@ if (-not $UseLocalLlm) {
     Write-Host "[1/3] API 모드 -> 로컬 LLM 생략" -ForegroundColor DarkGreen
 } elseif (Test-Health "http://127.0.0.1:8080/health") {
     Write-Host "[1/3] 로컬 LLM 이미 실행 중 -> 재사용" -ForegroundColor DarkGreen
+    if (-not $AgentOnly) {
+        # one started by the agent-only launcher has no vision module: screen chat needs it
+        try { $hasVision = (Invoke-RestMethod "http://127.0.0.1:8080/props" -TimeoutSec 3).modalities.vision } catch { $hasVision = $true }
+        if (-not $hasVision) { Write-Host "  주의: 실행 중인 LLM에 비전 모듈이 없어 화면 보기가 안 됩니다. 에이전트 전용 창을 닫고 다시 실행하세요." -ForegroundColor Yellow }
+    }
 } else {
     $LlamaExe = "$Root\tools\llama.cpp\llama-server.exe"
     $Qwen4Dir = "$Root\models\qwen4"
     $Qwen4Shard1 = "$Qwen4Dir\Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00001-of-00002.gguf"
     $Qwen4Shard2 = "$Qwen4Dir\Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00002-of-00002.gguf"
     $Qwen4Mmproj = "$Qwen4Dir\mmproj-F16.gguf"
+    # Qwen4-35B-A3B-Unbound v1.2 (nokeepai) IQ4_XS: fine-tuned, not abliterated; Chinese leakage
+    # fixed in the weights. Its shard 2 (the PLE/Engram table) is byte-identical to Heretic v2's,
+    # so it is a hardlink to that file. mmproj Q8_0 (614MB) instead of F16/BF16 (~900MB).
+    # Chosen over Heretic v2 when present. (Cyber GSQ-RCO IQ3_XXS was tried 2026-12-11: half the
+    # speed on this PC, ~8 tok/s, and was removed.)
+    $UnboundDir = "$Root\models\qwen4-unbound"
+    $UnboundShard1 = "$UnboundDir\Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002.gguf"
+    $UnboundShard2 = "$UnboundDir\Qwen4-35B-A3B-Unbound-IQ4_XS-00002-of-00002.gguf"
+    $UnboundMmproj = "$UnboundDir\mmproj-Q8_0.gguf"
 
     # Big models live on F: (C: is short on space); the old folder is still checked as a fallback.
     $BigModelDir = "F:\deepsiki_models"
@@ -51,8 +65,14 @@ if (-not $UseLocalLlm) {
     $GemmaMmproj = "$Root\models\gemma-4-E4B-mmproj-F16.gguf"
 
     $IsQwen4 = $false
+    $IsUnbound = $false
     $IsMoE26B = $false
-    if ((Test-Path $Qwen4Shard1) -and (Test-Path $Qwen4Shard2)) {
+    if ((Test-Path $UnboundShard1) -and (Test-Path $UnboundShard2) -and (Test-Path $UnboundMmproj)) {
+        $ModelPath = $UnboundShard1
+        $MmprojPath = $UnboundMmproj
+        $IsQwen4 = $true
+        $IsUnbound = $true
+    } elseif ((Test-Path $Qwen4Shard1) -and (Test-Path $Qwen4Shard2)) {
         $ModelPath = $Qwen4Shard1
         $MmprojPath = $Qwen4Mmproj
         $IsQwen4 = $true
@@ -76,8 +96,8 @@ if (-not $UseLocalLlm) {
     $CtxSize = if ($IsQwen4) { "36864" } else { "4096" }
     $Slots = if ($IsQwen4) { "2" } else { "1" }
     # The name the server reports (/v1/models): the model that is actually loaded
-    $ModelAlias = if ($IsQwen4) { "Qwen4-35B-A3B-Heretic-v2-IQ4_XS" } else { [IO.Path]::GetFileNameWithoutExtension($ModelPath) }
-    Write-Host "[1/3] 로컬 LLM 시작 ($(Split-Path -Leaf $ModelPath) + Vision) -> http://127.0.0.1:8080" -ForegroundColor Green
+    $ModelAlias = if ($IsUnbound) { "Qwen4-35B-A3B-Unbound-v1.2-IQ4_XS" } elseif ($IsQwen4) { "Qwen4-35B-A3B-Heretic-v2-IQ4_XS" } else { [IO.Path]::GetFileNameWithoutExtension($ModelPath) }
+    Write-Host "[1/3] 로컬 LLM 시작 ($(Split-Path -Leaf $ModelPath)$(if (-not $AgentOnly) { " + Vision" })) -> http://127.0.0.1:8080" -ForegroundColor Green
     $LlamaArgs = @(
         "-m", $ModelPath,
         "--alias", $ModelAlias,
@@ -102,6 +122,12 @@ if (-not $UseLocalLlm) {
             "-ot", "per_layer_token_embd=CPU",
             "-ub", "1024"
         )
+        if ($IsUnbound) {
+            # flash attention + 8-bit KV cache (half the KV VRAM); server-side sampling defaults
+            # (the voice chat sends the same temperature/presence penalty per request)
+            $LlamaArgs += @("-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "--temp", "0.6", "--presence-penalty", "0.1",
+                            "--repeat-penalty", "1.0")
+        }
     } elseif ($IsMoE26B) {
         # Split MoE experts onto 32GB DDR4 RAM (--load-mode none prevents Windows cold mmap page-fault stalls!)
         $LlamaArgs += @("--cpu-moe", "--load-mode", "none")
@@ -111,7 +137,8 @@ if (-not $UseLocalLlm) {
         #   (peak 5.3GB of 6GB with a screen image). -ub 2048 was ~1.4s faster cold but +200MB.
         $LlamaArgs += @("-ub", "1024", "--swa-full")
     }
-    if (Test-Path $MmprojPath) {
+    # agent-only: the agent never sends images, so no vision module (~0.6-0.9GB VRAM back)
+    if ((Test-Path $MmprojPath) -and -not $AgentOnly) {
         $LlamaArgs += @("--mmproj", $MmprojPath, "--image-max-tokens", "280")
         # With --cpu-moe, 26B-A4B uses only ~3.4GB VRAM, leaving ~2.5GB free -> mmproj (1.1GB) fits on GPU!
         # Set $VisionOnGpu = $false only if playing heavy VRAM games alongside.
