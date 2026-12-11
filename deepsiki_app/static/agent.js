@@ -282,6 +282,19 @@
       .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
     return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[+i])}</code>`);
   }
+  // The streaming answer as it can be drawn without flipping: finished lines, then the line
+  // being written unless it is a table row (a row shows once it is complete), and a table's
+  // first line waits until its |---| line has arrived.
+  function liveText(src) {
+    const cut = src.lastIndexOf("\n");
+    const tail = cut < 0 ? src : src.slice(cut + 1);
+    const lines = cut < 0 ? [] : src.slice(0, cut).split("\n");
+    const isRow = (l) => /^\s*\|/.test(l || "");
+    if (isRow(lines[lines.length - 1]) && !isRow(lines[lines.length - 2])) lines.pop();
+    if (!isRow(tail)) lines.push(tail);
+    return lines.join("\n");
+  }
+
   function md(src) {
     const lines = src.replace(/\r/g, "").split("\n");
     let out = "", i = 0;
@@ -629,7 +642,22 @@
     let think = null, thinkStart = 0;
     const toolEls = {};
     let seen = 0, finished = false, note = null;
-    const scroll = () => { if (log.scrollHeight - log.scrollTop - log.clientHeight < 160) log.scrollTop = log.scrollHeight; };
+    // Follow the bottom only while the reader is there: decided by their own scrolling, not by
+    // how much the last token grew the page (that left the view jumping between the two).
+    let pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 160;
+    const onScroll = () => { pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 60; };
+    log.addEventListener("scroll", onScroll, { passive: true });
+    const scroll = () => { if (pinned) log.scrollTop = log.scrollHeight; };
+    // The answer is redrawn at most once a frame, and while it streams only finished lines are
+    // drawn as markdown: a half-written table row or a header still waiting for its |---| line
+    // used to flip between a table and a paragraph with every token, shaking the page.
+    let paintRaf = 0;
+    const paint = (whole) => {
+      if (paintRaf) { cancelAnimationFrame(paintRaf); paintRaf = 0; }
+      body.innerHTML = md(whole ? reply.content : liveText(reply.content));
+      scroll();
+    };
+    const schedulePaint = () => { if (!paintRaf) paintRaf = requestAnimationFrame(() => { paintRaf = 0; paint(false); }); };
     const setNote = (text) => {
       if (!text) { if (note) note.remove(); note = null; return; }
       if (!note) { note = el("div", "stat"); w.append(note); }
@@ -669,8 +697,9 @@
         }
         if (ev.type === "content") {
           reply.content += ev.text;
-          body.innerHTML = md(reply.content);
+          schedulePaint();
         } else {
+          paint(true);  // the text before a tool call is complete
           const step = { type: "tool", name: ev.name, args: ev.args, result: "" };
           reply.steps.push(step);
           const term = ev.name === "terminal_run";
@@ -729,10 +758,11 @@
         const tools = reply.steps.filter((s) => s.type === "tool").length;
         const sp = reply.speeds && reply.speeds.length ? Math.max(...reply.speeds) : 0;
         reply.stat = `${ev.seconds}초${tools ? `, 도구 ${tools}번` : ""}${sp ? `, ${sp.toFixed(1)} tok/s` : ""}`;
+        paint(true);
         w.append(el("div", "stat", esc(reply.stat)));
         finished = true;
       }
-      scroll();
+      if (ev.type !== "content") scroll();
     }
 
     controller = new AbortController();
@@ -788,6 +818,8 @@
         }
       }
     } finally {
+      paint(true);
+      log.removeEventListener("scroll", onScroll);
       for (const s of reply.steps) delete s.el;
       delete reply.live;
       controller = null;
