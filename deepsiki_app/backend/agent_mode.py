@@ -338,6 +338,9 @@ class AgentChatRequest(BaseModel):
     # jobs handed over by the voice chat run unattended: no terminal_run, whose approval
     # would wait up to 10 minutes for a click nobody is there to make
     no_terminal: bool = False
+    # agent page switch: browser tools use a separate Chrome with an empty profile (no logins,
+    # cookies, extensions or ad-block) instead of the user's Brave
+    clean_browser: bool = False
 
 
 _ANSWER_RESERVE = 6000  # tokens kept free for the final answer (local model)
@@ -556,6 +559,8 @@ def _sse(obj: dict[str, Any]) -> str:
 
 async def _agent_stream(req: AgentChatRequest):
     cfg = _deps["load_settings"]()
+    if req.clean_browser:
+        cfg = dict(cfg, browser_agent_mode="clean")
     endpoint, headers, model, local = _target(cfg)
     effort = (req.effort or cfg.get("agent_reasoning_effort") or "high").lower()
     if effort not in EFFORTS:

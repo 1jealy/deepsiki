@@ -39,6 +39,22 @@ BROWSER_CANDIDATES = [
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 ]
 
+# "clean" mode (agent page switch): a separate Google Chrome with its own empty profile on its
+# own CDP port, for looking into sites without the user's logins, cookies, extensions or Brave
+# Shields (which block scripts and requests and change what the page does).
+CLEAN_CHROME_CANDIDATES = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+]
+CLEAN_CDP_PORT = 9224
+CLEAN_CDP_URL = f"http://127.0.0.1:{CLEAN_CDP_PORT}"
+
+
+def find_clean_chrome() -> Optional[str]:
+    return next((p for p in CLEAN_CHROME_CANDIDATES if p and Path(p).exists()), None)
+
+
 _DOM_SNAPSHOT_JS = r"""() => {
   const els = [];
   window.__dsAgentEls = [];
@@ -291,6 +307,7 @@ class BrowserAgentManager:
         self._page: Any = None
         self._proc: Optional[subprocess.Popen] = None
         self._dedicated_port = 9223
+        self.clean_profile_dir = profile_dir.parent / "chrome_clean_profile"
         # DevTools-style logs per page (agent mode's devtools tools), filled by listeners
         self._devlogs: dict[int, dict[str, Any]] = {}
         self._watched_context: Any = None
@@ -445,7 +462,7 @@ class BrowserAgentManager:
                     and (mode != "cdp" or self._cdp_url == cdp_url)
                     and not self._page.is_closed()
                 ):
-                    if self._mode == "cdp" and self._context is not None:
+                    if self._mode in ("cdp", "clean") and self._context is not None:
                         picked = _pick_best_page(self._context.pages)
                         if picked is not None and picked != self._page:
                             self._page = picked
@@ -459,6 +476,33 @@ class BrowserAgentManager:
         self._pw = await async_playwright().start()
         self._mode = mode
         self._cdp_url = cdp_url
+
+        if mode == "clean":
+            self._cdp_url = CLEAN_CDP_URL
+            try:
+                self._browser = await self._pw.chromium.connect_over_cdp(CLEAN_CDP_URL, timeout=900)
+            except Exception:
+                exe = find_clean_chrome()
+                if not exe:
+                    await self.close()
+                    raise RuntimeError("Google Chrome이 설치되어 있지 않아 깨끗한 크롬을 열지 못했습니다.")
+                self.clean_profile_dir.mkdir(parents=True, exist_ok=True)
+                args = [f"--remote-debugging-port={CLEAN_CDP_PORT}", f"--user-data-dir={self.clean_profile_dir}",
+                        "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+                        "--disable-sync", "about:blank"]
+                if os.name == "nt":
+                    import ctypes
+
+                    # shown on the user's desktop even though the backend runs hidden
+                    ctypes.windll.shell32.ShellExecuteW(
+                        None, "open", exe, " ".join(f'"{a}"' if " " in a else a for a in args), None, 1)
+                else:
+                    self._proc = subprocess.Popen([exe, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self._browser = await self._connect_cdp_with_retry(CLEAN_CDP_URL, timeout_sec=10.0)
+            contexts = self._browser.contexts
+            self._context = contexts[0] if contexts else await self._browser.new_context()
+            self._page = _pick_best_page(self._context.pages) or await self._context.new_page()
+            return self._page
 
         if mode == "cdp":
             try:
@@ -1202,7 +1246,7 @@ class BrowserAgentManager:
         browser's own /json list is ordered by last activation, so its first page is the one
         in front.
         """
-        if self._mode != "cdp" or self._context is None or not self._cdp_url:
+        if self._mode not in ("cdp", "clean") or self._context is None or not self._cdp_url:
             return page
         try:
             import urllib.request
@@ -1227,6 +1271,22 @@ class BrowserAgentManager:
         except Exception:
             pass
         return page
+
+    async def open_url(self, url: str, *, mode: str, cdp_url: str) -> str:
+        """Open an address in the agent's browser page (clean mode: in the separate Chrome)."""
+        async with self._lock:
+            page = await self._ensure_page(mode, cdp_url)
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            except Exception as exc:
+                return f"{url} 페이지를 열지 못했습니다: {exc}"
+            await self._bring_visible(page)
+            try:
+                title = await page.title()
+            except Exception:
+                title = ""
+            where = "깨끗한 크롬" if mode == "clean" else "브라우저"
+            return f"{where}에서 {url} 페이지를 열었습니다." + (f" 제목: {title}" if title else "")
 
     async def _bring_visible(self, page) -> None:
         try:

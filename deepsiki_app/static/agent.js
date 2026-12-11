@@ -595,6 +595,7 @@
       messages: c.messages.slice(0, -1).map((m) => ({ role: m.role, content: m.content || "" })),
       effort: effortSel.value,
       chat_id: c.id,
+      clean_browser: cleanToggle.getAttribute("aria-pressed") === "true",
     });
     await follow(c, reply, (signal) =>
       fetch("/api/agent/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: req, signal }));
@@ -825,6 +826,14 @@
   $("tab-tools").addEventListener("click", () => selectTab("tools"));
   document.addEventListener("visibilitychange", syncLive);
   effortSel.value = localStorage.getItem("deepsiki_agent_effort") || "high";
+  // browser tools in a separate Chrome without the user's logins (remembered per device)
+  const cleanToggle = $("clean-toggle");
+  const setClean = (on) => {
+    cleanToggle.setAttribute("aria-pressed", String(on));
+    localStorage.setItem("deepsiki_agent_clean_browser", on ? "1" : "");
+  };
+  setClean(localStorage.getItem("deepsiki_agent_clean_browser") === "1");
+  cleanToggle.addEventListener("click", () => setClean(cleanToggle.getAttribute("aria-pressed") !== "true"));
   effortSel.addEventListener("change", () => localStorage.setItem("deepsiki_agent_effort", effortSel.value));
 
   renderList();

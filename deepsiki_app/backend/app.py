@@ -1869,10 +1869,13 @@ async def _execute_llm_tool(
             return f"주인님 브라우저에서 유튜브 '{a}' 검색 결과를 열었습니다."
         mode = str(cfg.get("browser_agent_mode") or "dedicated").lower()
         cdp_url = str(cfg.get("browser_cdp_url") or "http://127.0.0.1:9222").strip()
+        if mode == "clean" and n == "browser_goal" and browser_agent._is_safe_http_url(a):
+            # agent page's clean-Chrome switch: addresses open there, not in the user's Brave
+            return await asyncio.wait_for(_browser_agent.open_url(a, mode=mode, cdp_url=cdp_url), timeout=40.0)
         # A plain address opens in the user's own Brave.
         if n == "browser_goal" and browser_agent._is_safe_http_url(a):
             return await asyncio.to_thread(_open_in_user_browser, a)
-        if mode != "cdp" and await _ensure_user_brave():
+        if mode not in ("cdp", "clean") and await _ensure_user_brave():
             # Clicks and page reading go to the user's own Brave when it can be driven.
             mode, cdp_url = "cdp", USER_BRAVE_CDP
         goal = (
@@ -1902,7 +1905,7 @@ async def _execute_llm_tool(
             return "브라우저 에이전트 설정이 꺼져 있습니다."
         mode = str(cfg.get("browser_agent_mode") or "dedicated").lower()
         cdp_url = str(cfg.get("browser_cdp_url") or "http://127.0.0.1:9222").strip()
-        if mode != "cdp" and await _ensure_user_brave():
+        if mode not in ("cdp", "clean") and await _ensure_user_brave():
             mode, cdp_url = "cdp", USER_BRAVE_CDP
         try:
             return await asyncio.wait_for(
