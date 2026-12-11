@@ -133,7 +133,10 @@ if (-not $UseLocalLlm) {
             "--load-mode", "mmap",
             "--lazy-mode", "on",
             "-ot", "per_layer_token_embd=CPU",
-            "-ub", "1024"
+            # agent-only reads long prompts (tool results) and has the VRAM the vision module and
+            # overlay would use: 2048-token batches read 13-16% faster (7.5k tokens 154 -> 179 tok/s,
+            # 14k 143 -> 162; measured 2026-12-11), +0.75GB VRAM, same generation speed
+            "-ub", $(if ($AgentOnly) { "2048" } else { "1024" })
         )
         if ($IsUnbound) {
             # flash attention + 8-bit KV cache (half the KV VRAM); server-side sampling defaults
@@ -237,7 +240,11 @@ if (-not $ready) {
 # Re-measured 2026-12-11 (32k context, 2 slots; ~6.6GB of it is real working memory):
 # 12GB and 10GB run the same (~17-19 tok/s, prompt ~42 tok/s) and 10GB frees ~1.6GB more;
 # 9GB and 8GB read prompts ~25% slower. Applied after load so loading is not slowed.
-$LlamaWsCapGB = 10
+# Agent-only gets 18GB: reading a long prompt passes over every expert (~17GB), and at 10GB those
+# pages were dropped and fetched again on every pass: a 14k-token prompt read at 108 tok/s capped,
+# 163 uncapped (llama-server then holds ~17GB; measured 2026-12-11 with Brave open). The voice
+# chat's prompts are short and mostly cached, so it keeps the 10GB that leaves more RAM free.
+$LlamaWsCapGB = $(if ($AgentOnly) { 18 } else { 10 })
 if ($UseLocalLlm -and $ready) {
     try {
         Add-Type -ErrorAction Stop @"
