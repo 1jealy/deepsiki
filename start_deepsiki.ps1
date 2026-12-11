@@ -127,6 +127,11 @@ if (-not $UseLocalLlm) {
             # (the voice chat sends the same temperature/presence penalty per request)
             $LlamaArgs += @("-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "--temp", "0.6", "--presence-penalty", "0.1",
                             "--repeat-penalty", "1.0")
+            # agent-only: the model's built-in MTP head drafts 1 token ahead (measured 2026-12-11, standalone):
+            #   400-token tables/code 24.6 -> 27.0 tok/s (85% of drafts accepted), +0.4GB VRAM;
+            #   short voice replies 23.7 -> 22.0, so it stays off with the voice chat. 3-token drafts
+            #   (the default) made voice replies 33% slower; --moe-cache-mib 512/1024 was slower everywhere.
+            if ($AgentOnly) { $LlamaArgs += @("--spec-type", "draft-mtp", "--spec-draft-n-max", "1") }
         }
     } elseif ($IsMoE26B) {
         # Split MoE experts onto 32GB DDR4 RAM (--load-mode none prevents Windows cold mmap page-fault stalls!)
