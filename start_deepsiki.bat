@@ -1,3 +1,3 @@
 @echo off
-chcp 65001 >nul
-powershell -ExecutionPolicy Bypass -File "%~dp0start_deepsiki.ps1"
+wscript.exe //nologo "%~dp0start_deepsiki.vbs"
+exit /b 0
