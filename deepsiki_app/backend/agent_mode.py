@@ -24,6 +24,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
+import agent_files
 from tool_compact import compact_tool_result
 
 router = APIRouter()
@@ -99,7 +100,13 @@ def _fn(name: str, desc: str, arg_desc: str, required: bool = True) -> dict[str,
 TOOLS = [
     _fn("web_search", "웹 검색. 결과 8개를 제목, 링크, 요약으로 준다. 요약만으로 부족하면 fetch_url로 링크를 읽는다.", "검색어"),
     _fn("news_search", "뉴스 검색. 날짜·언론사·링크가 붙은 최신 기사 8개. 최근 소식, 이번 주 일, 사건에 쓴다.", "검색어"),
-    _fn("fetch_url", "링크의 기사·문서 본문만 뽑아 읽는다 (메뉴·광고 제외). 검색 결과를 자세히 확인할 때.", "http(s) URL"),
+    _fn("fetch_url", "링크의 기사·문서 본문만 뽑아 읽는다 (메뉴·광고 제외). PDF 링크도 쪽별로 읽는다. 검색 결과를 자세히 확인할 때.",
+        "http(s) URL. 긴 PDF는 'URL 31'처럼 쪽 번호를 붙여 그 쪽부터"),
+    _fn("list_dir", "이 PC의 폴더 안 파일·하위 폴더 목록(크기, 수정 시각). 승인 없이 읽기만 한다.",
+        "폴더 경로와 거르기 (예: '~/Desktop', 'C:/Users/melky/Downloads *.pdf'). 비우면 홈 폴더", False),
+    _fn("read_file", "이 PC의 파일을 읽는다: 텍스트·코드·CSV·JSON 등과 PDF(쪽별). 승인 없이 읽기만 하며, "
+        "비밀번호·키가 든 파일은 열지 않는다.",
+        "파일 경로. 긴 파일은 뒤에 시작 위치(텍스트는 글자, PDF는 쪽)를 붙인다. 예: '~/Downloads/보고서.pdf 12'"),
     _fn("browser_read", "주인님 브라우저에 지금 열린 페이지를 읽고 요약한다.", "무엇을 볼지 (비워도 됨)", False),
     _fn("browser_goal", "주인님 브라우저에서 URL을 열거나 클릭·입력 같은 작업을 한다.", "URL 또는 할 일"),
     _fn("devtools_console", "개발자 도구 콘솔: 주인님 브라우저 현재 탭의 console 로그·JS 오류. 사이트 오류 원인 찾을 때.",
@@ -142,7 +149,7 @@ TOOLS = [
 
 # safe to run at the same time when the model asks for several in one step (no shared browser,
 # no approval prompt)
-PARALLEL_TOOLS = {"web_search", "news_search", "fetch_url", "read_tool_output"}
+PARALLEL_TOOLS = {"web_search", "news_search", "fetch_url", "read_tool_output", "list_dir", "read_file"}
 _FAILED = re.compile(r"실패|오류|에러|찾지 못|없습니다|error|fail|not found|timed? ?out|denied|refused", re.I)
 
 
@@ -171,6 +178,7 @@ SYSTEM_PROMPT = (
     "기사 읽기 2~4개면 충분하다. 같은 내용을 반복해서 찾지 않는다.\n"
     "- 도구 결과에 없는 사실·수치·링크를 지어내지 않는다. 확인 못 한 것은 못 했다고 말한다.\n"
     "- 검색 결과로 답했으면 출처 링크를 마지막에 붙인다.\n"
+    "- 이 PC의 파일·폴더는 list_dir, read_file로 읽는다 (승인 없음). terminal_run은 실행하거나 바꿀 일에만 쓴다.\n"
     "- 답은 마크다운으로 정리한다 (제목, 목록, 표, 코드 블록).\n"
 
     "- 한국어로 답한다. 한자(漢字)·중국어·일본어 문자는 쓰지 않는다. 인용한 고유명사만 예외다."
@@ -272,9 +280,13 @@ def _extract_article(raw_html: str, url: str) -> str:
 
 
 async def _fetch_url(url: str) -> str:
-    url = url.strip().strip("<>\"'")
+    url = url.strip()
+    # 'URL 31': a PDF from page 31 on (a long PDF's text ends with where to go on)
+    m = re.match(r"^(\S+)\s+(\d+)\s*(?:쪽|페이지|p)?.*$", url)
+    start_page = int(m.group(2)) if m else 1
+    url = (m.group(1) if m else url).strip("<>\"'")
     if not re.match(r"^https?://", url, re.I):
-        return "http(s) 주소만 읽을 수 있습니다."
+        return "http(s) 주소만 읽을 수 있습니다. 이 PC의 파일은 read_file로 읽는다."
     try:
         timeout = aiohttp.ClientTimeout(total=20)
         headers = {"User-Agent": _UA, "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8"}
@@ -283,6 +295,14 @@ async def _fetch_url(url: str) -> str:
                 if r.status != 200:
                     return f"페이지를 읽지 못했습니다 (HTTP {r.status}). 다른 링크를 읽어 보세요."
                 ctype = r.headers.get("Content-Type", "")
+                if "pdf" in ctype.lower() or (str(r.url).lower().split("?")[0].endswith(".pdf") and "html" not in ctype):
+                    buf = bytearray()
+                    async for chunk in r.content.iter_chunked(262144):
+                        buf += chunk
+                        if len(buf) > agent_files.PDF_MAX_BYTES:
+                            return f"PDF가 너무 큽니다 ({agent_files.PDF_MAX_BYTES // 1_000_000}MB 넘음)."
+                    text = await asyncio.to_thread(agent_files.pdf_text, bytes(buf), start_page)
+                    return f"[PDF: {r.url}]\n{text}"
                 if "html" not in ctype and "text" not in ctype:
                     return f"HTML 페이지가 아닙니다 ({ctype or '알 수 없는 형식'})."
                 # content.read(n) returns whatever has arrived (often one chunk): read to the end
@@ -314,6 +334,10 @@ async def _run_tool(name: str, args_json: str, cfg: dict[str, Any]) -> str:
         arg = args_json or ""
     if name == "fetch_url":
         return await _fetch_url(arg)
+    if name == "list_dir":
+        return await asyncio.to_thread(agent_files.list_dir, arg)
+    if name == "read_file":
+        return await asyncio.to_thread(agent_files.read_file, arg)
     if name in ("web_search", "news_search"):
         if not bool(cfg.get("web_search_enabled", True)):
             return "웹 검색 설정이 꺼져 있습니다."

@@ -4,7 +4,7 @@
 (() => {
   const STORE = "deepsiki_agent_chats_v1";
   const TOOL_NAMES = {
-    web_search: "웹 검색", news_search: "뉴스 검색", fetch_url: "페이지 읽기", browser_read: "브라우저 읽기",
+    web_search: "웹 검색", news_search: "뉴스 검색", fetch_url: "페이지 읽기", browser_read: "브라우저 읽기", list_dir: "폴더 보기", read_file: "파일 읽기",
     terminal_run: "터미널", browser_goal: "브라우저 조작", youtube_play: "유튜브", launch_app: "앱 실행",
     sys_status: "PC 상태", git_status: "Git 상태", clipboard_read: "클립보드",
     media: "미디어", timer: "타이머", terminal_watch: "터미널 감시",
